@@ -21,8 +21,24 @@ public sealed class PaymentOptions
 
 public sealed class CashierOptions
 {
-    /// <summary>Shared key for the cashier endpoints, sent in X-Api-Key.</summary>
-    public string ApiKey { get; set; } = "";
+    /// <summary>What the cashier types on the sign-in screen.</summary>
+    public string Password { get; set; } = "";
+
+    /// <summary>Key the API signs and checks cashier tokens with.</summary>
+    public string JwtSigningKey { get; set; } = "";
+
+    /// <summary>One working day by default; the cashier signs in again after that.</summary>
+    public int TokenLifetimeMinutes { get; set; } = 480;
+}
+
+/// <summary>Requests per minute per client address on the endpoints that need no sign-in.</summary>
+public sealed class RateLimitOptions
+{
+    /// <summary>Sign-in attempts. Low, because the only thing to guess is one password.</summary>
+    public int LoginPerMinute { get; set; } = 5;
+
+    /// <summary>The customer's page (it polls while the payment is pending).</summary>
+    public int PayPerMinute { get; set; } = 120;
 }
 
 public sealed class TerminalOptions
@@ -63,6 +79,8 @@ public sealed class TerminalRegistry
 
         return new TerminalRegistry(terminals);
     }
+
+    public IEnumerable<TerminalOptions> All => _terminals.Values.OrderBy(t => t.Id, StringComparer.Ordinal);
 
     public TerminalOptions? Find(string? id) =>
         id is not null && _terminals.TryGetValue(id, out var terminal) ? terminal : null;

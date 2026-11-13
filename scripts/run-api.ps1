@@ -22,7 +22,13 @@ Get-Content $envFile | Where-Object { $_ -match '^\s*([A-Z_]+)\s*=(.*)$' } | For
 $env:ConnectionStrings__Postgres = "Host=localhost;Port=5433;Database=qrpos;Username=qrpos;Password=$($values.POSTGRES_PASSWORD)"
 $env:Payments__TokenSecret = $values.PAYMENT_TOKEN_SECRET
 $env:Payments__PayUrlBase = $values.PAY_URL_BASE
-$env:Cashier__ApiKey = $values.CASHIER_API_KEY
+$env:Cashier__Password = $values.CASHIER_PASSWORD
+$env:Cashier__JwtSigningKey = $values.CASHIER_JWT_KEY
+$i = 0
+foreach ($origin in ("$($values.CORS_ORIGINS)" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+    Set-Item "env:Cors__Origins__$i" $origin
+    $i++
+}
 $env:Terminals__0__Id = $values.TERMINAL_ID
 $env:Terminals__0__Name = $values.TERMINAL_NAME
 $env:Terminals__0__Secret = $values.TERMINAL_SECRET

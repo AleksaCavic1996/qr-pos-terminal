@@ -115,6 +115,21 @@ public sealed class PaymentRepository(NpgsqlDataSource dataSource)
             new { terminalId },
             cancellationToken);
 
+    /// <summary>The newest payments first, optionally for one terminal.</summary>
+    public async Task<IReadOnlyList<Payment>> ListRecentAsync(string? terminalId, int limit, CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        var rows = await connection.QueryAsync<PaymentRow>(new CommandDefinition(
+            $"""
+            SELECT {Columns} FROM payments
+            WHERE @terminalId::text IS NULL OR terminal_id = @terminalId
+            ORDER BY created_at DESC LIMIT @limit
+            """,
+            new { terminalId, limit },
+            cancellationToken: cancellationToken));
+        return rows.Select(row => row.ToPayment()).ToList();
+    }
+
     /// <summary>Pending to Paid. Returns null when the payment is not pending any more or is past its deadline.</summary>
     public Task<Payment?> MarkPaidAsync(Guid id, DateTimeOffset now, CancellationToken cancellationToken) =>
         QueryAsync(

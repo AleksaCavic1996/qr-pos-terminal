@@ -30,7 +30,8 @@ public sealed record TestTerminal(string Id, string Secret);
 public sealed class ApiFixture : IAsyncLifetime
 {
     public const string Image = "postgres:18.6-alpine";
-    public const string CashierKey = "test-cashier-key-0123456789abcdef-0123456789";
+    public const string CashierPassword = "test-cashier-password";
+    public const string JwtSigningKey = "test-jwt-signing-key-0123456789abcdef-0123456789";
     public const string TokenSecret = "test-token-secret-0123456789abcdef-0123456789";
     public const string PayUrlBase = "https://pay.test/p/";
     public const int LifetimeSeconds = 120;
@@ -56,7 +57,11 @@ public sealed class ApiFixture : IAsyncLifetime
             builder.UseSetting("Payments:PayUrlBase", PayUrlBase);
             builder.UseSetting("Payments:LifetimeSeconds", LifetimeSeconds.ToString(CultureInfo.InvariantCulture));
             builder.UseSetting("Payments:SweepIntervalSeconds", "0");   // tests run the sweep themselves
-            builder.UseSetting("Cashier:ApiKey", CashierKey);
+            builder.UseSetting("Cashier:Password", CashierPassword);
+            builder.UseSetting("Cashier:JwtSigningKey", JwtSigningKey);
+            // The test server has no client address, so all tests share one rate-limit bucket.
+            // The customer-page limit is lifted; the sign-in limit keeps its default and has its own test.
+            builder.UseSetting("RateLimits:PayPerMinute", "100000");
             for (var i = 0; i < TerminalCount; i++)
             {
                 builder.UseSetting($"Terminals:{i}:Id", TerminalId(i));
@@ -92,12 +97,18 @@ public sealed class ApiFixture : IAsyncLifetime
             : throw new InvalidOperationException("Raise TerminalCount: the tests need more terminals.");
     }
 
-    public HttpClient Cashier()
+    /// <summary>A signed-in cashier. The token is made directly, so tests do not spend sign-in attempts.</summary>
+    public HttpClient Cashier() => WithToken(CashierToken(Clock.GetUtcNow()));
+
+    public HttpClient WithToken(string token)
     {
         var client = Factory.CreateClient();
-        client.DefaultRequestHeaders.Add(CashierKeyFilter.HeaderName, CashierKey);
+        client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
         return client;
     }
+
+    public static string CashierToken(DateTimeOffset issuedAt, string signingKey = JwtSigningKey) =>
+        CashierAuth.CreateToken(new CashierOptions { JwtSigningKey = signingKey }, issuedAt, out _);
 
     public HttpClient Anonymous() => Factory.CreateClient();
 

@@ -4,6 +4,12 @@ namespace QrPos.Api;
 
 public sealed record CreatePaymentRequest(string? TerminalId, string? Amount, string? Currency);
 
+public sealed record LoginRequest(string? Password);
+
+public sealed record LoginResponse(string Token, DateTimeOffset ExpiresAt);
+
+public sealed record TerminalResponse(string Id, string Name);
+
 /// <summary>What the cashier and the terminal see. Amounts are decimal strings, never floating point numbers.</summary>
 public sealed record PaymentResponse(
     Guid Id,

@@ -18,7 +18,7 @@ Get-Content (Join-Path $root '.env') | Where-Object { $_ -match '^\s*([A-Z_]+)\s
     $null = $_ -match '^\s*([A-Z_]+)\s*=(.*)$'
     $values[$Matches[1]] = $Matches[2].Trim()
 }
-$cashier = @{ 'X-Api-Key' = $values.CASHIER_API_KEY }
+$cashier = @{}
 $script:failed = 0
 
 function Check([string]$name, [bool]$ok, [string]$detail = '') {
@@ -50,6 +50,11 @@ do {
 } while (-not $ready -and (Get-Date) -lt $deadline)
 Check 'API and gateway are up' $ready
 if (-not $ready) { exit 1 }
+
+$login = Invoke-RestMethod -Method Post "$Api/api/auth/login" -ContentType 'application/json' `
+    -Body (@{ password = $values.CASHIER_PASSWORD } | ConvertTo-Json)
+$cashier = @{ Authorization = "Bearer $($login.token)" }
+Check 'cashier signed in' ([bool]$login.token)
 
 Check 'terminal connected and idle' (Wait-Screen 'idle' 30) ((Invoke-RestMethod "$Gateway/status").terminal | ConvertTo-Json -Compress)
 

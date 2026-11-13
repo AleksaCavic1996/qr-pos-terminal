@@ -1,27 +1,72 @@
+using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.Extensions.Options;
+using Microsoft.IdentityModel.JsonWebTokens;
+using Microsoft.IdentityModel.Tokens;
 using QrPos.Core;
 
 namespace QrPos.Api;
 
-/// <summary>Cashier endpoints: one shared key in X-Api-Key.</summary>
-public sealed class CashierKeyFilter(IOptions<CashierOptions> options) : IEndpointFilter
+/// <summary>
+/// The cashier signs in with a password and gets a short-lived JWT, which the cashier page keeps in
+/// memory for the browser session. A long-lived API key cannot be used here: anything shipped to a
+/// browser is public.
+/// </summary>
+public static class CashierAuth
 {
-    public const string HeaderName = "X-Api-Key";
+    private const string Issuer = "qrpos-api";
+    private const string Audience = "qrpos-cashier";
 
-    public async ValueTask<object?> InvokeAsync(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
+    public static void AddCashierAuthentication(this IServiceCollection services)
     {
-        var presented = context.HttpContext.Request.Headers[HeaderName].ToString();
-        // Hash both sides first so the comparison is constant-time even when the lengths differ.
-        var matches = CryptographicOperations.FixedTimeEquals(
-            SHA256.HashData(Encoding.UTF8.GetBytes(presented)),
-            SHA256.HashData(Encoding.UTF8.GetBytes(options.Value.ApiKey)));
-
-        return matches
-            ? await next(context)
-            : Responses.Problem(StatusCodes.Status401Unauthorized, "invalid_api_key", "Missing or wrong API key.");
+        services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer();
+        services.AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme)
+            .Configure<IOptions<CashierOptions>, TimeProvider>((jwt, cashier, clock) =>
+            {
+                jwt.MapInboundClaims = false;
+                jwt.TokenValidationParameters = new TokenValidationParameters
+                {
+                    ValidIssuer = Issuer,
+                    ValidAudience = Audience,
+                    IssuerSigningKey = SigningKey(cashier.Value),
+                    ValidAlgorithms = [SecurityAlgorithms.HmacSha256],
+                    // Expiry is checked against the application clock, like everything else here,
+                    // so tests can move time instead of waiting.
+                    LifetimeValidator = (notBefore, expires, _, _) =>
+                    {
+                        var now = clock.GetUtcNow().UtcDateTime;
+                        return expires is not null && now < expires && (notBefore is null || now >= notBefore);
+                    },
+                };
+            });
+        services.AddAuthorization();
     }
+
+    public static bool PasswordMatches(CashierOptions options, string? presented) =>
+        // Hash both sides first so the comparison is constant-time even when the lengths differ.
+        CryptographicOperations.FixedTimeEquals(
+            SHA256.HashData(Encoding.UTF8.GetBytes(presented ?? "")),
+            SHA256.HashData(Encoding.UTF8.GetBytes(options.Password)));
+
+    public static string CreateToken(CashierOptions options, DateTimeOffset now, out DateTimeOffset expiresAt)
+    {
+        expiresAt = now.AddMinutes(options.TokenLifetimeMinutes);
+        return new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
+        {
+            Issuer = Issuer,
+            Audience = Audience,
+            Subject = new ClaimsIdentity([new Claim(JwtRegisteredClaimNames.Sub, "cashier")]),
+            IssuedAt = now.UtcDateTime,
+            NotBefore = now.UtcDateTime,
+            Expires = expiresAt.UtcDateTime,
+            SigningCredentials = new SigningCredentials(SigningKey(options), SecurityAlgorithms.HmacSha256),
+        });
+    }
+
+    private static SymmetricSecurityKey SigningKey(CashierOptions options) =>
+        new(Encoding.UTF8.GetBytes(options.JwtSigningKey));
 }
 
 /// <summary>

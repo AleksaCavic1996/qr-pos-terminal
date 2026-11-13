@@ -7,10 +7,28 @@ public static class Endpoints
 {
     public const string IdempotencyHeader = "Idempotency-Key";
 
-    /// <summary>The cashier creates, reads and cancels payments.</summary>
+    public const string LoginRateLimit = "login";
+    public const string PayRateLimit = "pay";
+
+    /// <summary>The cashier signs in, then creates, reads and cancels payments.</summary>
     public static void MapCashierEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/payments").AddEndpointFilter<CashierKeyFilter>();
+        app.MapPost("/api/auth/login", (LoginRequest request, IOptions<CashierOptions> options, TimeProvider clock) =>
+            CashierAuth.PasswordMatches(options.Value, request.Password)
+                ? Results.Ok(new LoginResponse(
+                    CashierAuth.CreateToken(options.Value, clock.GetUtcNow(), out var expiresAt), expiresAt))
+                : Responses.Problem(StatusCodes.Status401Unauthorized, "invalid_credentials", "Wrong password."))
+            .RequireRateLimiting(LoginRateLimit);
+
+        app.MapGet("/api/terminals", (TerminalRegistry terminals) =>
+                Results.Ok(terminals.All.Select(t => new TerminalResponse(t.Id, t.Name))))
+            .RequireAuthorization();
+
+        var group = app.MapGroup("/api/payments").RequireAuthorization();
+
+        group.MapGet("", async (string? terminalId, int? limit, PaymentService service, CancellationToken cancellationToken) =>
+            Results.Ok((await service.ListRecentAsync(terminalId, limit ?? 20, cancellationToken))
+                .Select(payment => payment.ToResponse(service))));
 
         group.MapPost("", async (
             CreatePaymentRequest request,
@@ -87,7 +105,7 @@ public static class Endpoints
     /// <summary>The customer's page: opened from the QR code, no login. The signed token is the only credential.</summary>
     public static void MapPayEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/pay");
+        var group = app.MapGroup("/api/pay").RequireRateLimiting(PayRateLimit);
 
         group.MapGet("{token}", async (
             string token, PaymentService service, TerminalRegistry terminals, CancellationToken cancellationToken) =>

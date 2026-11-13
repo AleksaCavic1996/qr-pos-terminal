@@ -17,8 +17,11 @@ function New-Secret {
 }
 
 $lines = Get-Content (Join-Path $root '.env.example') | ForEach-Object {
-    if ($_ -match '^(POSTGRES_PASSWORD|PAYMENT_TOKEN_SECRET|CASHIER_API_KEY|TERMINAL_SECRET)=$') {
+    if ($_ -match '^(POSTGRES_PASSWORD|PAYMENT_TOKEN_SECRET|CASHIER_JWT_KEY|TERMINAL_SECRET)=$') {
         "$($Matches[1])=$(New-Secret)"
+    } elseif ($_ -eq 'CASHIER_PASSWORD=') {
+        # Shorter, because a person types it.
+        "CASHIER_PASSWORD=$((New-Secret).Substring(0, 16))"
     } else {
         $_
     }

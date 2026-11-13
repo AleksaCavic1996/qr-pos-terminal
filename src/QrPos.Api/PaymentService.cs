@@ -58,6 +58,9 @@ public sealed class PaymentService(
     public Task<Payment?> GetAsync(Guid id, CancellationToken cancellationToken) =>
         repository.GetAsync(id, cancellationToken);
 
+    public Task<IReadOnlyList<Payment>> ListRecentAsync(string? terminalId, int limit, CancellationToken cancellationToken) =>
+        repository.ListRecentAsync(terminalId, Math.Clamp(limit, 1, 100), cancellationToken);
+
     public Task<Payment?> GetLatestForTerminalAsync(string terminalId, CancellationToken cancellationToken) =>
         repository.GetLatestForTerminalAsync(terminalId, cancellationToken);
 

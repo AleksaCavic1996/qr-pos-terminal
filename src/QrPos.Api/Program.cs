@@ -1,3 +1,4 @@
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Npgsql;
@@ -17,7 +18,8 @@ builder.Services.AddOptions<PaymentOptions>()
     .ValidateOnStart();
 builder.Services.AddOptions<CashierOptions>()
     .Bind(builder.Configuration.GetSection("Cashier"))
-    .Validate(o => o.ApiKey.Length >= 32, "Cashier:ApiKey must be at least 32 characters.")
+    .Validate(o => o.Password.Length >= 12, "Cashier:Password must be at least 12 characters.")
+    .Validate(o => o.JwtSigningKey.Length >= 32, "Cashier:JwtSigningKey must be at least 32 characters.")
     .ValidateOnStart();
 
 builder.Services.AddSingleton(TerminalRegistry.FromConfiguration(builder.Configuration));
@@ -28,6 +30,23 @@ builder.Services.AddSingleton<PaymentService>();
 builder.Services.AddHostedService<ExpirySweeper>();
 builder.Services.AddProblemDetails();
 builder.Services.AddHealthChecks().AddCheck<PostgresHealthCheck>("postgres", tags: ["ready"]);
+builder.Services.AddCashierAuthentication();
+
+// The pages are served from another origin (the Vite dev server locally, Static Web Apps on Azure).
+var allowedOrigins = builder.Configuration.GetSection("Cors:Origins").Get<string[]>() ?? [];
+builder.Services.AddCors(cors => cors.AddDefaultPolicy(policy => policy
+    .WithOrigins(allowedOrigins)
+    .WithMethods("GET", "POST")
+    .WithHeaders("Authorization", "Content-Type", Endpoints.IdempotencyHeader)));
+
+// Sign-in and the customer's page need no credentials, so they are limited per client address.
+var limits = builder.Configuration.GetSection("RateLimits").Get<RateLimitOptions>() ?? new RateLimitOptions();
+builder.Services.AddRateLimiter(limiter =>
+{
+    limiter.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    limiter.AddPolicy(Endpoints.LoginRateLimit, http => PerClient(http, limits.LoginPerMinute));
+    limiter.AddPolicy(Endpoints.PayRateLimit, http => PerClient(http, limits.PayPerMinute));
+});
 
 var app = builder.Build();
 
@@ -35,6 +54,11 @@ if (app.Configuration.GetValue("Database:MigrateOnStartup", true))
 {
     DatabaseMigrator.Migrate(connectionString, app.Logger);
 }
+
+app.UseCors();
+app.UseRateLimiter();
+app.UseAuthentication();
+app.UseAuthorization();
 
 // Live: the process answers. Ready: it can also reach the database.
 app.MapHealthChecks("/health/live", new HealthCheckOptions { Predicate = _ => false });
@@ -45,6 +69,11 @@ app.MapTerminalEndpoints();
 app.MapPayEndpoints();
 
 app.Run();
+
+static RateLimitPartition<string> PerClient(HttpContext http, int permitsPerMinute) =>
+    RateLimitPartition.GetFixedWindowLimiter(
+        http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = permitsPerMinute, Window = TimeSpan.FromMinutes(1) });
 
 namespace QrPos.Api
 {

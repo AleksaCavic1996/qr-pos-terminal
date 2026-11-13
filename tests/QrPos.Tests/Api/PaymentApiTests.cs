@@ -120,14 +120,83 @@ public sealed class PaymentApiTests(ApiFixture api)
         Assert.Equal("idempotency_key_required", await ApiFixture.ProblemCodeAsync(noKey));
     }
 
-    [Fact]
-    public async Task Cashier_endpoints_need_the_api_key()
-    {
-        using var response = await api.Anonymous().SendAsync(
-            ApiFixture.CreateRequest(new TestTerminal("test-term-00", ""), "5.00", "k"), Ct);
+    // ---- cashier sign-in --------------------------------------------------
 
-        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
-        Assert.Equal("invalid_api_key", await ApiFixture.ProblemCodeAsync(response));
+    [Fact]
+    public async Task Cashier_endpoints_need_a_valid_token()
+    {
+        var now = api.Clock.GetUtcNow();
+        var clients = new[]
+        {
+            api.Anonymous(),
+            api.WithToken("not-a-token"),
+            api.WithToken(ApiFixture.CashierToken(now, signingKey: "another-signing-key-0123456789abcdef-0123456789")),
+            api.WithToken(ApiFixture.CashierToken(now.AddHours(-9))),      // issued for 8 hours
+        };
+
+        foreach (var client in clients)
+        {
+            using var create = await client.SendAsync(
+                ApiFixture.CreateRequest(new TestTerminal("test-term-00", ""), "5.00", "k"), Ct);
+            using var list = await client.GetAsync("/api/payments", Ct);
+            using var terminals = await client.GetAsync("/api/terminals", Ct);
+            Assert.Equal(HttpStatusCode.Unauthorized, create.StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, list.StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, terminals.StatusCode);
+        }
+
+        using var almostExpired = await api.WithToken(ApiFixture.CashierToken(now.AddHours(-7))).GetAsync("/api/terminals", Ct);
+        Assert.Equal(HttpStatusCode.OK, almostExpired.StatusCode);
+    }
+
+    [Fact]
+    public async Task Sign_in_gives_a_working_token_rejects_a_wrong_password_and_is_rate_limited()
+    {
+        // One test, because all three share the sign-in rate limit and must run in this order.
+        var client = api.Anonymous();
+
+        using var good = await client.PostAsJsonAsync("/api/auth/login", new LoginRequest(ApiFixture.CashierPassword), Ct);
+        Assert.Equal(HttpStatusCode.OK, good.StatusCode);
+        var login = (await good.Content.ReadFromJsonAsync<LoginResponse>(Ct))!;
+        Assert.Equal(api.Clock.GetUtcNow().AddHours(8), login.ExpiresAt);
+        using var terminals = await api.WithToken(login.Token).GetAsync("/api/terminals", Ct);
+        Assert.Equal(HttpStatusCode.OK, terminals.StatusCode);
+
+        using var bad = await client.PostAsJsonAsync("/api/auth/login", new LoginRequest("guess"), Ct);
+        Assert.Equal(HttpStatusCode.Unauthorized, bad.StatusCode);
+        Assert.Equal("invalid_credentials", await ApiFixture.ProblemCodeAsync(bad));
+
+        // Five attempts a minute: two are used, so the limit is hit within the next four.
+        var statuses = new List<HttpStatusCode>();
+        for (var i = 0; i < 4; i++)
+        {
+            using var attempt = await client.PostAsJsonAsync("/api/auth/login", new LoginRequest("guess"), Ct);
+            statuses.Add(attempt.StatusCode);
+        }
+
+        Assert.Equal(HttpStatusCode.TooManyRequests, statuses[^1]);
+        Assert.Equal(3, statuses.Count(s => s == HttpStatusCode.Unauthorized));
+    }
+
+    [Fact]
+    public async Task The_cashier_lists_terminals_and_recent_payments_newest_first()
+    {
+        var terminal = api.NextTerminal();
+        var cashier = api.Cashier();
+        var first = await api.CreateAsync(terminal, "10.00");
+        using var cancel = await cashier.PostAsync($"/api/payments/{first.Id}/cancel", null, Ct);
+        api.Clock.Advance(TimeSpan.FromSeconds(1));
+        var second = await api.CreateAsync(terminal, "20.00");
+
+        var terminals = (await cashier.GetFromJsonAsync<TerminalResponse[]>("/api/terminals", Ct))!;
+        Assert.Contains(terminals, t => t.Id == terminal.Id && t.Name.StartsWith("Test shop"));
+
+        var mine = (await cashier.GetFromJsonAsync<PaymentResponse[]>($"/api/payments?terminalId={terminal.Id}", Ct))!;
+        Assert.Equal([second.Id, first.Id], mine.Select(p => p.Id));
+        Assert.Equal(["Pending", "Cancelled"], mine.Select(p => p.Status));
+
+        var limited = (await cashier.GetFromJsonAsync<PaymentResponse[]>("/api/payments?limit=1", Ct))!;
+        Assert.Single(limited);
     }
 
     // ---- paying -----------------------------------------------------------
