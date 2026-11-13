@@ -74,6 +74,10 @@ class SerialLink:
 
     # ---- lifecycle ----------------------------------------------------------
 
+    def set_button_handler(self, handler: Callable[[], None]) -> None:
+        """The handler runs on the reader thread, so it must return quickly."""
+        self._on_button = handler
+
     def start(self) -> None:
         self._thread = threading.Thread(target=self._reader, name="serial-link", daemon=True)
         self._thread.start()
