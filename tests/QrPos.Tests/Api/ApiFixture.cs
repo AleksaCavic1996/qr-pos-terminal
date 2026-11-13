@@ -1,0 +1,147 @@
+using System.Globalization;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Time.Testing;
+using QrPos.Api;
+using QrPos.Core;
+using Testcontainers.PostgreSql;
+
+namespace QrPos.Tests.Api;
+
+[CollectionDefinition(Name)]
+public sealed class ApiCollection : ICollectionFixture<ApiFixture>
+{
+    public const string Name = "api";
+}
+
+public sealed record TestTerminal(string Id, string Secret);
+
+/// <summary>
+/// The real API in memory against a throwaway PostgreSQL container with the real migrations.
+/// The clock is fake and shared, so tests move time forward instead of waiting. Every test takes
+/// its own terminal, which keeps tests independent although they share one database.
+/// The image matches docker-compose.yml.
+/// </summary>
+public sealed class ApiFixture : IAsyncLifetime
+{
+    public const string Image = "postgres:18.6-alpine";
+    public const string CashierKey = "test-cashier-key-0123456789abcdef-0123456789";
+    public const string TokenSecret = "test-token-secret-0123456789abcdef-0123456789";
+    public const string PayUrlBase = "https://pay.test/p/";
+    public const int LifetimeSeconds = 120;
+    private const int TerminalCount = 64;
+
+    private readonly PostgreSqlContainer _container = new PostgreSqlBuilder(Image).Build();
+    private int _nextTerminal = -1;
+
+    public FakeTimeProvider Clock { get; } = new(new DateTimeOffset(2026, 11, 13, 12, 0, 0, TimeSpan.Zero));
+
+    public WebApplicationFactory<PaymentOptions> Factory { get; private set; } = null!;
+
+    public PaymentRepository Repository => Factory.Services.GetRequiredService<PaymentRepository>();
+
+    public async ValueTask InitializeAsync()
+    {
+        await _container.StartAsync();
+        Factory = new WebApplicationFactory<PaymentOptions>().WithWebHostBuilder(builder =>
+        {
+            // Program reads these before the services are built.
+            builder.UseSetting("ConnectionStrings:Postgres", _container.GetConnectionString());
+            builder.UseSetting("Payments:TokenSecret", TokenSecret);
+            builder.UseSetting("Payments:PayUrlBase", PayUrlBase);
+            builder.UseSetting("Payments:LifetimeSeconds", LifetimeSeconds.ToString(CultureInfo.InvariantCulture));
+            builder.UseSetting("Payments:SweepIntervalSeconds", "0");   // tests run the sweep themselves
+            builder.UseSetting("Cashier:ApiKey", CashierKey);
+            for (var i = 0; i < TerminalCount; i++)
+            {
+                builder.UseSetting($"Terminals:{i}:Id", TerminalId(i));
+                builder.UseSetting($"Terminals:{i}:Name", $"Test shop {i}");
+                builder.UseSetting($"Terminals:{i}:Secret", TerminalSecret(i));
+            }
+
+            builder.ConfigureTestServices(services =>
+            {
+                services.RemoveAll<TimeProvider>();
+                services.AddSingleton<TimeProvider>(Clock);
+            });
+        });
+        _ = Factory.Server;   // start the host now, which also runs the migrations
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Factory is not null)
+        {
+            await Factory.DisposeAsync();
+        }
+
+        await _container.DisposeAsync();
+    }
+
+    /// <summary>A terminal no other test uses.</summary>
+    public TestTerminal NextTerminal()
+    {
+        var i = Interlocked.Increment(ref _nextTerminal);
+        return i < TerminalCount
+            ? new TestTerminal(TerminalId(i), TerminalSecret(i))
+            : throw new InvalidOperationException("Raise TerminalCount: the tests need more terminals.");
+    }
+
+    public HttpClient Cashier()
+    {
+        var client = Factory.CreateClient();
+        client.DefaultRequestHeaders.Add(CashierKeyFilter.HeaderName, CashierKey);
+        return client;
+    }
+
+    public HttpClient Anonymous() => Factory.CreateClient();
+
+    public static HttpRequestMessage CreateRequest(TestTerminal terminal, string amount, string key, string currency = "RSD") =>
+        new(HttpMethod.Post, "/api/payments")
+        {
+            Headers = { { Endpoints.IdempotencyHeader, key } },
+            Content = JsonContent.Create(new CreatePaymentRequest(terminal.Id, amount, currency)),
+        };
+
+    public async Task<PaymentResponse> CreateAsync(TestTerminal terminal, string amount = "450.00")
+    {
+        using var response = await Cashier().SendAsync(CreateRequest(terminal, amount, Guid.NewGuid().ToString()));
+        response.EnsureSuccessStatusCode();
+        return (await response.Content.ReadFromJsonAsync<PaymentResponse>())!;
+    }
+
+    /// <summary>A terminal request signed the way the gateway signs it.</summary>
+    public HttpRequestMessage Signed(
+        TestTerminal terminal,
+        HttpMethod method,
+        string path,
+        string? secret = null,
+        DateTimeOffset? at = null,
+        string? signedPath = null)
+    {
+        var timestamp = (at ?? Clock.GetUtcNow()).ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
+        var request = new HttpRequestMessage(method, path);
+        request.Headers.Add(TerminalSignatureFilter.TerminalHeader, terminal.Id);
+        request.Headers.Add(TerminalSignatureFilter.TimestampHeader, timestamp);
+        request.Headers.Add(TerminalSignatureFilter.SignatureHeader,
+            RequestSignature.Compute(secret ?? terminal.Secret, timestamp, method.Method, signedPath ?? path, []));
+        return request;
+    }
+
+    public static string TokenOf(PaymentResponse payment) => payment.PayUrl[PayUrlBase.Length..];
+
+    public static async Task<string?> ProblemCodeAsync(HttpResponseMessage response)
+    {
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        return document.RootElement.TryGetProperty("code", out var code) ? code.GetString() : null;
+    }
+
+    private static string TerminalId(int i) => $"test-term-{i:00}";
+
+    private static string TerminalSecret(int i) => $"test-terminal-secret-{i:00}-0123456789abcdef";
+}

@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/QrPos.Api/QrPos.Api.csproj" />
+    <Project Path="src/QrPos.Core/QrPos.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/QrPos.Tests/QrPos.Tests.csproj" />
+  </Folder>
+</Solution>
