@@ -493,3 +493,7 @@ __pycache__/
 
 # Gateway runtime state
 gateway/*.sqlite3
+
+# Web (Vite)
+node_modules/
+web/dist/
