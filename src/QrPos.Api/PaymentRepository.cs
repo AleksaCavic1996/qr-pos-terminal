@@ -21,9 +21,13 @@ public enum CreateOutcome
 public sealed record CreateResult(CreateOutcome Outcome, Payment? Payment);
 
 /// <summary>
-/// All state changes are single UPDATE statements whose WHERE clause states the precondition
+/// All state changes are single statements whose WHERE clause states the precondition
 /// ("still pending and not past the deadline"). Two requests racing for the same payment cannot both
 /// succeed: the database lets one statement change the row and the other finds nothing to update.
+///
+/// The same statement also writes the webhook event to the outbox (see 002_outbox.sql), so a state
+/// change and its event are stored together or not at all.
+///
 /// The current time always comes from the caller, never from the database clock, so tests control it.
 /// </summary>
 public sealed class PaymentRepository(NpgsqlDataSource dataSource)
@@ -36,6 +40,8 @@ public sealed class PaymentRepository(NpgsqlDataSource dataSource)
         completed_at AS CompletedAt, cancelled_by AS CancelledBy, request_hash AS RequestHash
         """;
 
+    private const string ExpireWhere = "status = 'Pending' AND expires_at <= @now";
+
     public async Task<CreateResult> CreateAsync(
         Payment payment,
         string idempotencyKey,
@@ -47,25 +53,30 @@ public sealed class PaymentRepository(NpgsqlDataSource dataSource)
 
         // An overdue payment the sweep has not reached yet must not keep the terminal busy.
         await connection.ExecuteAsync(new CommandDefinition(
-            """
-            UPDATE payments SET status = 'Expired', completed_at = expires_at
-            WHERE terminal_id = @TerminalId AND status = 'Pending' AND expires_at <= @CreatedAt
-            """,
-            new { payment.TerminalId, payment.CreatedAt },
+            ChangeWithEvent(
+                $"UPDATE payments SET status = 'Expired', completed_at = expires_at WHERE terminal_id = @TerminalId AND {ExpireWhere}",
+                PaymentEvents.Failed,
+                occurredAt: "expires_at",
+                select: "count(*)"),
+            new { payment.TerminalId, now = payment.CreatedAt },
             transaction,
             cancellationToken: cancellationToken));
 
         int inserted;
         try
         {
-            inserted = await connection.ExecuteAsync(new CommandDefinition(
-                """
-                INSERT INTO payments (id, terminal_id, amount_minor, currency, status, reference,
-                                      idempotency_key, request_hash, created_at, expires_at)
-                VALUES (@Id, @TerminalId, @AmountMinor, @Currency, 'Pending', @Reference,
-                        @idempotencyKey, @requestHash, @CreatedAt, @ExpiresAt)
-                ON CONFLICT (terminal_id, idempotency_key) DO NOTHING
-                """,
+            inserted = await connection.ExecuteScalarAsync<int>(new CommandDefinition(
+                ChangeWithEvent(
+                    """
+                    INSERT INTO payments (id, terminal_id, amount_minor, currency, status, reference,
+                                          idempotency_key, request_hash, created_at, expires_at)
+                    VALUES (@Id, @TerminalId, @AmountMinor, @Currency, 'Pending', @Reference,
+                            @idempotencyKey, @requestHash, @now, @ExpiresAt)
+                    ON CONFLICT (terminal_id, idempotency_key) DO NOTHING
+                    """,
+                    PaymentEvents.Authorized,
+                    occurredAt: "created_at",
+                    select: "count(*)"),
                 new
                 {
                     payment.Id,
@@ -75,7 +86,7 @@ public sealed class PaymentRepository(NpgsqlDataSource dataSource)
                     payment.Reference,
                     idempotencyKey,
                     requestHash,
-                    payment.CreatedAt,
+                    now = payment.CreatedAt,
                     payment.ExpiresAt,
                 },
                 transaction,
@@ -133,11 +144,11 @@ public sealed class PaymentRepository(NpgsqlDataSource dataSource)
     /// <summary>Pending to Paid. Returns null when the payment is not pending any more or is past its deadline.</summary>
     public Task<Payment?> MarkPaidAsync(Guid id, DateTimeOffset now, CancellationToken cancellationToken) =>
         QueryAsync(
-            $"""
-            UPDATE payments SET status = 'Paid', completed_at = @now
-            WHERE id = @id AND status = 'Pending' AND expires_at > @now
-            RETURNING {Columns}
-            """,
+            ChangeWithEvent(
+                "UPDATE payments SET status = 'Paid', completed_at = @now WHERE id = @id AND status = 'Pending' AND expires_at > @now",
+                PaymentEvents.Captured,
+                occurredAt: "completed_at",
+                select: Columns),
             new { id, now },
             cancellationToken);
 
@@ -149,12 +160,15 @@ public sealed class PaymentRepository(NpgsqlDataSource dataSource)
         DateTimeOffset now,
         CancellationToken cancellationToken) =>
         QueryAsync(
-            $"""
-            UPDATE payments SET status = 'Cancelled', completed_at = @now, cancelled_by = @cancelledBy
-            WHERE id = @id AND status = 'Pending' AND expires_at > @now
-              AND (@terminalId::text IS NULL OR terminal_id = @terminalId)
-            RETURNING {Columns}
-            """,
+            ChangeWithEvent(
+                """
+                UPDATE payments SET status = 'Cancelled', completed_at = @now, cancelled_by = @cancelledBy
+                WHERE id = @id AND status = 'Pending' AND expires_at > @now
+                  AND (@terminalId::text IS NULL OR terminal_id = @terminalId)
+                """,
+                PaymentEvents.Failed,
+                occurredAt: "completed_at",
+                select: Columns),
             new { id, cancelledBy, terminalId, now },
             cancellationToken);
 
@@ -162,11 +176,31 @@ public sealed class PaymentRepository(NpgsqlDataSource dataSource)
     public async Task<int> ExpireOverdueAsync(DateTimeOffset now, CancellationToken cancellationToken)
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
-        return await connection.ExecuteAsync(new CommandDefinition(
-            "UPDATE payments SET status = 'Expired', completed_at = expires_at WHERE status = 'Pending' AND expires_at <= @now",
+        return await connection.ExecuteScalarAsync<int>(new CommandDefinition(
+            ChangeWithEvent(
+                $"UPDATE payments SET status = 'Expired', completed_at = expires_at WHERE {ExpireWhere}",
+                PaymentEvents.Failed,
+                occurredAt: "expires_at",
+                select: "count(*)"),
             new { now },
             cancellationToken: cancellationToken));
     }
+
+    /// <summary>
+    /// Wraps a change to payments so that one statement changes the rows, writes one outbox event per
+    /// changed row and returns the result. PostgreSQL runs both data-modifying parts atomically.
+    /// Needs the @now parameter.
+    /// </summary>
+    private static string ChangeWithEvent(string change, string eventType, string occurredAt, string select) => $"""
+        WITH changed AS (
+            {change}
+            RETURNING *
+        ), logged AS (
+            INSERT INTO outbox_events (id, payment_id, event_type, amount_minor, currency, occurred_at, created_at, next_attempt_at)
+            SELECT uuidv7(), id, '{eventType}', amount_minor, currency, {occurredAt}, @now, @now FROM changed
+        )
+        SELECT {select} FROM changed
+        """;
 
     private async Task<Payment?> QueryAsync(string sql, object parameters, CancellationToken cancellationToken)
     {

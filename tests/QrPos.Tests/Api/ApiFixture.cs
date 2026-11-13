@@ -44,7 +44,15 @@ public sealed class ApiFixture : IAsyncLifetime
 
     public WebApplicationFactory<PaymentOptions> Factory { get; private set; } = null!;
 
+    public const string WebhookUrl = "https://merchant.test/webhooks/payments";
+    public const string WebhookSecret = "test-webhook-signing-secret";
+    public const int WebhookMaxAttempts = 3;
+
+    public RecordingReceiver Receiver { get; } = new(WebhookSecret);
+
     public PaymentRepository Repository => Factory.Services.GetRequiredService<PaymentRepository>();
+
+    public WebhookDispatcher Dispatcher => Factory.Services.GetRequiredService<WebhookDispatcher>();
 
     public async ValueTask InitializeAsync()
     {
@@ -62,6 +70,11 @@ public sealed class ApiFixture : IAsyncLifetime
             // The test server has no client address, so all tests share one rate-limit bucket.
             // The customer-page limit is lifted; the sign-in limit keeps its default and has its own test.
             builder.UseSetting("RateLimits:PayPerMinute", "100000");
+            builder.UseSetting("Webhooks:Url", WebhookUrl);
+            builder.UseSetting("Webhooks:SigningSecret", WebhookSecret);
+            builder.UseSetting("Webhooks:PollSeconds", "0");            // tests run the dispatcher themselves
+            builder.UseSetting("Webhooks:MaxAttempts", WebhookMaxAttempts.ToString(CultureInfo.InvariantCulture));
+            builder.UseSetting("Webhooks:BatchSize", "10000");          // one call drains what other tests left behind
             for (var i = 0; i < TerminalCount; i++)
             {
                 builder.UseSetting($"Terminals:{i}:Id", TerminalId(i));
@@ -73,6 +86,9 @@ public sealed class ApiFixture : IAsyncLifetime
             {
                 services.RemoveAll<TimeProvider>();
                 services.AddSingleton<TimeProvider>(Clock);
+                // Webhooks go to an in-memory receiver instead of the network.
+                services.AddHttpClient(WebhookDispatcher.HttpClientName)
+                    .ConfigurePrimaryHttpMessageHandler(() => Receiver);
             });
         });
         _ = Factory.Server;   // start the host now, which also runs the migrations

@@ -28,6 +28,15 @@ builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(connectionString));
 builder.Services.AddSingleton<PaymentRepository>();
 builder.Services.AddSingleton<PaymentService>();
 builder.Services.AddHostedService<ExpirySweeper>();
+
+builder.Services.AddOptions<WebhookOptions>()
+    .Bind(builder.Configuration.GetSection("Webhooks"))
+    .Validate(o => o.Url.Length == 0 || Uri.TryCreate(o.Url, UriKind.Absolute, out _), "Webhooks:Url must be an absolute URL.")
+    .Validate(o => o.Url.Length == 0 || o.SigningSecret.Length >= 16, "Webhooks:SigningSecret must be set when Webhooks:Url is.")
+    .ValidateOnStart();
+builder.Services.AddHttpClient(WebhookDispatcher.HttpClientName, client => client.Timeout = TimeSpan.FromSeconds(10));
+builder.Services.AddSingleton<WebhookDispatcher>();
+builder.Services.AddHostedService(services => services.GetRequiredService<WebhookDispatcher>());
 builder.Services.AddProblemDetails();
 builder.Services.AddHealthChecks().AddCheck<PostgresHealthCheck>("postgres", tags: ["ready"]);
 builder.Services.AddCashierAuthentication();

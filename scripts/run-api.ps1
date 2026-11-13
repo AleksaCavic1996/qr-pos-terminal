@@ -22,6 +22,8 @@ Get-Content $envFile | Where-Object { $_ -match '^\s*([A-Z_]+)\s*=(.*)$' } | For
 $env:ConnectionStrings__Postgres = "Host=localhost;Port=5433;Database=qrpos;Username=qrpos;Password=$($values.POSTGRES_PASSWORD)"
 $env:Payments__TokenSecret = $values.PAYMENT_TOKEN_SECRET
 $env:Payments__PayUrlBase = $values.PAY_URL_BASE
+$env:Webhooks__Url = "$($values.WEBHOOK_URL)"
+$env:Webhooks__SigningSecret = "$($values.WEBHOOK_SIGNING_SECRET)"
 $env:Cashier__Password = $values.CASHIER_PASSWORD
 $env:Cashier__JwtSigningKey = $values.CASHIER_JWT_KEY
 $i = 0
