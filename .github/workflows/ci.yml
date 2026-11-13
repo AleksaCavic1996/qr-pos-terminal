@@ -1,0 +1,156 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push to the same branch makes the running workflow pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+jobs:
+  api:
+    name: API - build and tests (.NET, PostgreSQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      # The cache key changes whenever a package version changes in any project.
+      - uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'global.json') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Restore
+        run: dotnet restore
+
+      # Warnings fail the build, so they cannot pile up unnoticed.
+      - name: Build
+        run: dotnet build --no-restore --configuration Release -warnaserror
+
+      # The API tests start PostgreSQL with Testcontainers, using the runner's Docker.
+      - name: Test
+        run: >
+          dotnet test --no-build --configuration Release --results-directory TestResults
+          -- --report-xunit-trx
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: api-test-results
+          path: TestResults/*.trx
+          if-no-files-found: ignore
+
+  gateway:
+    name: Gateway - tests (Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: gateway
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: gateway/pyproject.toml
+
+      - name: Install
+        run: pip install -e ".[dev]"
+
+      # No board in CI: the serial port is replaced by an in-memory device that follows the protocol.
+      - name: Test
+        run: python -m pytest -q
+
+      # The firmware cannot run here, but a syntax error in it should still fail the build.
+      - name: Compile the device firmware
+        run: python -m py_compile ../device/main.py ../device/pos_terminal.py
+
+  web:
+    name: Web - tests and build (TypeScript)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Test
+        run: npm test
+
+      # The build runs the TypeScript compiler first, so a type error fails here.
+      - name: Build
+        run: npm run build
+
+  # The image is built on every run, so a broken Dockerfile fails a pull request.
+  # It is pushed only from main, and only after every test passed.
+  publish-image:
+    name: Build API image, publish to GHCR from main
+    needs: [api, gateway, web]
+    runs-on: ubuntu-latest
+    env:
+      PUBLISH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      # GITHUB_TOKEN is enough to push to this repository's packages. No stored credentials.
+      - if: env.PUBLISH == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Every image gets the commit SHA as a tag, so a deployment can name exactly what it runs.
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/qr-pos-api
+          tags: |
+            type=sha,format=long
+            type=raw,value=latest
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: src/QrPos.Api/Dockerfile
+          push: ${{ env.PUBLISH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api

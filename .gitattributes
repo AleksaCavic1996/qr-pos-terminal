@@ -1,0 +1,5 @@
+# Text files are stored with LF and checked out with LF on every machine, so the same file has
+# the same bytes locally, in CI and inside the container image.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.png binary
