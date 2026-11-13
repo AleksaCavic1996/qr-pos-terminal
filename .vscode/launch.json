@@ -1,0 +1,15 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      // Runs the gateway under the debugger. Stop any other gateway first: only one process can hold COM4.
+      "name": "Gateway (debug)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "qrpos_gateway",
+      "cwd": "${workspaceFolder}/gateway",
+      "python": "${workspaceFolder}/gateway/.venv/Scripts/python.exe",
+      "justMyCode": true
+    }
+  ]
+}
