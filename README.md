@@ -9,6 +9,22 @@ project this one builds on.
 **The payments are simulated.** No real money moves, the QR format is this project's own, and
 nothing here talks to a bank or a payment scheme.
 
+## In action
+
+One payment of 8,774.00 RSD, reference `3S3XHQ`, on the Azure deployment.
+
+The cashier enters the amount. The page follows the payment live and lists the recent ones:
+
+<img src="docs/images/cashier.png" alt="Cashier page: keypad, the pending payment on the terminal, recent payments" width="720">
+
+| 1. The terminal shows the QR code | 2. The customer's phone opens the link | 3. The terminal shows the outcome |
+|---|---|---|
+| <img src="docs/images/terminal-qr.jpg" alt="Terminal with the QR code, amount, reference and countdown" width="300"> | <img src="docs/images/phone-pay.jpg" alt="Customer's payment page on a phone with the amount, reference and Pay button" width="180"> | <img src="docs/images/terminal-paid.jpg" alt="Terminal showing PLACENO (paid) with the amount and reference" width="300"> |
+
+The reference is shown on both screens, so the customer can check that the phone shows the
+payment on the terminal in front of them. Between payments the terminal shows `SPREMAN` (ready);
+the button on the board cancels the payment on the screen.
+
 ## Architecture
 
 ```mermaid
