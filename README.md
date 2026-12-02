@@ -2,7 +2,8 @@
 
 A small point-of-sale system built around a real device. A Sipeed Maix Dock (K210, MicroPython)
 shows a QR code for a payment, the customer scans it with a phone and confirms, and the terminal
-shows the outcome. The API runs on Azure and reports every payment, with signed webhooks, to
+shows the outcome. It also works the other way round: the customer shows a one-time code from
+the phone, and the terminal's camera reads it. The API runs on Azure and reports every payment, with signed webhooks, to
 [azure-webhook-processor](https://github.com/AleksaCavic1996/azure-webhook-processor), the
 project this one builds on.
 
@@ -25,6 +26,19 @@ The reference is shown on both screens, so the customer can check that the phone
 payment on the terminal in front of them. Between payments the terminal shows `SPREMAN` (ready);
 the button on the board cancels the payment on the screen.
 
+### The other way round: the terminal reads the customer's code
+
+The customer opens `/kod` and gets a one-time code, valid for 60 seconds. While a payment is on
+the screen, the terminal's camera looks for such a code, and reading it pays the payment.
+
+| 1. The customer's code | 2. After the terminal read it | A forged code is refused |
+|---|---|---|
+| <img src="docs/images/phone-code.jpg" alt="Customer's phone showing a one-time QR code, valid 55 more seconds" width="180"> | <img src="docs/images/phone-code-paid.jpg" alt="Customer's phone: paid 858.00 RSD to Demo prodavnica" width="180"> | <img src="docs/images/terminal-code-refused.jpg" alt="Terminal showing GRESKA, Kod nije vazeci (the code is not valid)" width="300"> |
+
+The cashier sees how each payment was paid (`kodom` = with the customer's code):
+
+<img src="docs/images/cashier-code.png" alt="Cashier page: recent payments, two of them paid with the customer's code" width="640">
+
 ## Architecture
 
 ```mermaid
@@ -36,7 +50,7 @@ flowchart LR
     github([GitHub Actions]) -- "OIDC: migrate, new image, pages" --> qrpos
 
     subgraph desk [On the desk]
-        terminal["Terminal<br/>Maix Dock, MicroPython"]
+        terminal["Terminal<br/>Maix Dock, MicroPython<br/>screen, button, camera"]
         gateway["Gateway<br/>Python, FastAPI"]
         terminal <-- "USB serial<br/>framed, acknowledged" --> gateway
     end
@@ -65,10 +79,10 @@ flowchart LR
 
 | Part | What | Stack |
 |---|---|---|
-| `device/` | Terminal firmware: draws the QR code and status screens, reports the button | MicroPython (MaixPy) |
+| `device/` | Terminal firmware: draws the QR code and status screens, reports the button and the codes its camera reads | MicroPython (MaixPy) |
 | `gateway/` | Runs on the PC next to the terminal; everything that needs a network | Python, FastAPI |
 | `src/QrPos.Api` | Payment lifecycle, expiry, idempotency, signed QR tokens, webhook outbox | .NET 10, PostgreSQL |
-| `web/` | Cashier page and the customer's payment page | TypeScript, React, Vite |
+| `web/` | Cashier page, the customer's payment page and the customer's own code | TypeScript, React, Vite |
 | `infra/` | All Azure resources and the deployment scripts | Bicep, PowerShell |
 | `tests/` | API and domain tests against a real PostgreSQL | xUnit v3, Testcontainers |
 | `docs/` | The serial protocol | |
@@ -88,6 +102,10 @@ flowchart LR
 
 A payment ends in exactly one of `Paid`, `Expired` or `Cancelled` and never changes again. The
 cashier can cancel from the page, and the terminal's button cancels too.
+
+Paying with the customer's code replaces steps 3 and 4: the camera reads the code, the terminal
+sends it to the gateway, and the gateway asks the API, with a signed request, to pay the payment
+on the screen with it.
 
 ## Design
 
@@ -112,6 +130,14 @@ change and its event are stored together or not at all. The dispatcher claims du
 `FOR UPDATE SKIP LOCKED` and a lease, sends them signed (HMAC-SHA256 over timestamp and body),
 retries with backoff (5 s, 10 s, 20 s ... up to 10 minutes, 8 attempts), and does not retry a `4xx`.
 Delivery is at least once; the receiver ignores an event id it has already processed.
+
+**Customer codes are single-use by construction.** A code is an id and an expiry with a truncated
+HMAC, like the payment link, but with its own version byte, so neither can pass for the other. The
+statement that pays a payment with a code also inserts the code into a table whose primary key is
+the code id, and only for a payment that really changed. A second use finds the row; two terminals
+reading the same code at the same moment end with one payment and one unique-key violation. The
+camera runs only while a payment is on the screen, reports only codes with the `QRPOS-C:` prefix,
+and a refused code is explained on the terminal for three seconds before the QR code returns.
 
 **Time comes from the caller.** The API never asks the database for the time, so tests move a fake
 clock instead of waiting two minutes for a payment to expire.
@@ -159,7 +185,8 @@ safe next to a live API: expiring is a conditional `UPDATE`, and events are clai
   projects can never disagree about it.
 - **Every caller is authenticated its own way.** The terminal signs each request (HMAC over method,
   path, timestamp and body, accepted within five minutes). The cashier signs in with a password and
-  gets a JWT. The customer holds a signed, unguessable token for one payment.
+  gets a JWT. The customer holds a signed, unguessable token for one payment, or a signed code
+  that pays once and expires in a minute, so a screenshot of it is of no use later.
 - **Rate limits count the real caller.** Behind the Container Apps ingress the API takes the client
   address from `X-Forwarded-For`, using only the entry the ingress itself appended. A client that
   sends the header itself cannot pick a fresh bucket; this was checked against the live deployment.
@@ -233,4 +260,6 @@ A demo of the terminal without any backend: `python -m qrpos_gateway.demo --port
 | Shared PostgreSQL server | A server per project | Deleting the other project removes this database too; the migrator is a server admin. |
 | One API replica | Horizontal scaling | Rate limits are counted in memory; a second replica would double them. |
 | Static Web Apps Free, API on its own origin | Linked backend (Standard tier) | CORS, and the API address is built into the pages. |
+| Customer code without an account | A wallet with sign-in | Anyone can get a code; in this simulation it stands for a wallet with unlimited funds. |
+| Camera only while a payment is shown | Scanning all the time | No code is read between payments; decoding slows the device loop to about 7 frames a second while it runs. |
 | Simulated payments, own QR format | A real scheme (IPS, card) | Shows the mechanics, not a certified integration. |
