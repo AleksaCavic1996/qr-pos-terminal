@@ -2,8 +2,8 @@
 // Free tier: global CDN and HTTPS at no cost. The pages call the API on its own address (CORS),
 // because linking an API backend to the site needs the Standard tier.
 
-@description('Static Web Apps runs in fewer regions than the rest. West Europe is the closest one.')
-param location string = 'westeurope'
+@description('Static Web Apps runs in a few regions only, and West Europe refused new sites for this subscription.')
+param location string = 'eastus2'
 param tags object
 
 @description('Principal id of the identity GitHub Actions deploys with. It reads the upload token.')

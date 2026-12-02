@@ -71,6 +71,8 @@ var commonEnv = [
   { name: 'Database__MigrateOnStartup', value: 'false' }
   { name: 'Webhooks__Url', value: webhookUrl }
   { name: 'Webhooks__SigningSecret', secretRef: 'webhook-signing-secret' }
+  // Every webhook request otherwise writes four lines; failures are still logged by the dispatcher.
+  { name: 'Logging__LogLevel__System.Net.Http.HttpClient', value: 'Warning' }
 ]
 
 resource api 'Microsoft.App/containerApps@2025-01-01' = {

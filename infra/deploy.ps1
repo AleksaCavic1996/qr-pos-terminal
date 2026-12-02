@@ -103,24 +103,27 @@ try {
         }
     } | ConvertTo-Json -Depth 5 | Set-Content -Path $parametersFile -Encoding utf8
 
-    $operation = if ($WhatIf) { 'what-if' } else { 'create' }
-    $outputs = az deployment sub $operation `
-        --name qr-pos-terminal `
-        --location $Location `
-        --template-file $template `
-        --parameters "@$parametersFile" `
-        --parameters location=$Location resourceGroupName=$ResourceGroupName imageTag=$ImageTag `
-                     sharedResourceGroupName=$SharedResourceGroupName sharedPostgresServerName=$postgresServer `
-                     sharedEnvironmentName=$environment sharedVaultName=$sharedVault webhookUrl=$webhookUrl `
-                     deployerPrincipalId=$deployerId `
-        --query properties.outputs -o json
+    $arguments = @(
+        '--name', 'qr-pos-terminal', '--location', $Location, '--template-file', $template,
+        '--parameters', "@$parametersFile",
+        '--parameters', "location=$Location", "resourceGroupName=$ResourceGroupName", "imageTag=$ImageTag",
+        "sharedResourceGroupName=$SharedResourceGroupName", "sharedPostgresServerName=$postgresServer",
+        "sharedEnvironmentName=$environment", "sharedVaultName=$sharedVault", "webhookUrl=$webhookUrl",
+        "deployerPrincipalId=$deployerId"
+    )
+    if ($WhatIf) {
+        az deployment sub what-if @arguments
+        if ($LASTEXITCODE -ne 0) { throw 'What-if failed.' }
+        return
+    }
+
+    $outputs = az deployment sub create @arguments --query properties.outputs -o json
     if ($LASTEXITCODE -ne 0) { throw 'Deployment failed.' }
 }
 finally {
     Remove-Item $parametersFile -ErrorAction SilentlyContinue
 }
 
-if ($WhatIf) { return }
 $out = $outputs | ConvertFrom-Json
 
 # ---- Database: migrations and the API's role ------------------------------------------------------

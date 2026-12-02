@@ -167,3 +167,92 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=api
           cache-to: type=gha,mode=max,scope=api
+
+  # Rolls this commit out to Azure: migration first, then the API and the background job, then the
+  # pages. Signs in with OIDC as id-qrpos-deploy, which may only change these apps (infra/modules).
+  deploy:
+    name: Deploy to Azure (migration, API, jobs, pages)
+    needs: publish-image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # One rollout at a time; a newer one waits instead of racing the migration.
+    concurrency:
+      group: deploy-azure
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RESOURCE_GROUP: rg-qr-pos
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      # The migration runs before the new API, so the API never sees a schema older than its code.
+      # Migrations only add, so the old API keeps working while this runs.
+      - name: Migrate the database with this commit's image
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/qr-pos-api:sha-$GITHUB_SHA"
+          az containerapp job update -g "$RESOURCE_GROUP" -n job-qrpos-migrate --image "$image" --output none
+          execution=$(az containerapp job start -g "$RESOURCE_GROUP" -n job-qrpos-migrate --query name --output tsv)
+          for attempt in $(seq 1 40); do
+            sleep 10
+            status=$(az containerapp job execution show -g "$RESOURCE_GROUP" -n job-qrpos-migrate \
+              --job-execution-name "$execution" --query properties.status --output tsv)
+            echo "$execution: $status"
+            case "$status" in
+              Succeeded) exit 0 ;;
+              Failed|Stopped|Degraded) exit 1 ;;
+            esac
+          done
+          echo "The migration did not finish in time." >&2
+          exit 1
+
+      - name: Update the API and the background job to this commit's image
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/qr-pos-api:sha-$GITHUB_SHA"
+          az containerapp update -g "$RESOURCE_GROUP" -n ca-qrpos-api --image "$image" \
+            --query properties.latestRevisionName --output tsv
+          az containerapp job update -g "$RESOURCE_GROUP" -n job-qrpos-background --image "$image" --output none
+
+      - name: Wait until the new API revision answers its readiness check
+        run: |
+          fqdn=$(az containerapp show -g "$RESOURCE_GROUP" -n ca-qrpos-api \
+            --query properties.configuration.ingress.fqdn --output tsv)
+          echo "API_URL=https://$fqdn" >> "$GITHUB_ENV"
+          for attempt in $(seq 1 20); do
+            status=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 30 "https://$fqdn/health/ready" || true)
+            echo "attempt $attempt: /health/ready -> $status"
+            if [ "$status" = "200" ]; then exit 0; fi
+            sleep 10
+          done
+          echo "The API did not become ready." >&2
+          exit 1
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # The API address is baked into the build; the pages call the API directly (CORS).
+      - name: Build the pages for the API on Azure
+        working-directory: web
+        run: |
+          npm ci
+          VITE_API_BASE="$API_URL" npm run build
+
+      # The upload token is read with the deploy identity and masked, so no long-lived token is stored in GitHub.
+      - name: Upload the pages to Static Web Apps
+        working-directory: web
+        run: |
+          site=$(az staticwebapp list -g "$RESOURCE_GROUP" --query "[0].name" --output tsv)
+          token=$(az staticwebapp secrets list -g "$RESOURCE_GROUP" -n "$site" --query properties.apiKey --output tsv)
+          echo "::add-mask::$token"
+          SWA_CLI_DEPLOYMENT_TOKEN="$token" npx --yes @azure/static-web-apps-cli@2 deploy ./dist --env production

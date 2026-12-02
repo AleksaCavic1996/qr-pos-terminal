@@ -28,6 +28,8 @@ $env:OUTBOX_PATH = Join-Path $root 'gateway\outbox-azure.sqlite3'
 if (-not $env:TERMINAL_SECRET) { throw "Could not read terminal-secret from $vault." }
 
 Write-Host "Gateway -> $env:API_BASE_URL (terminal $TerminalId). Status: http://127.0.0.1:8787/status"
+# The gateway logs to stderr; with 'Stop', Windows PowerShell would treat every log line as an error.
+$ErrorActionPreference = 'Continue'
 Push-Location (Join-Path $root 'gateway')
 try {
     & .venv\Scripts\python -m qrpos_gateway
