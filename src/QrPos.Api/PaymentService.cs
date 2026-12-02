@@ -16,6 +16,28 @@ public enum TransitionOutcome
 
 public sealed record TransitionResult(TransitionOutcome Outcome, Payment? Payment);
 
+public enum CodeOutcome
+{
+    Paid,
+
+    /// <summary>Not a code this server issued (forged, damaged, or some other QR code).</summary>
+    Invalid,
+    Expired,
+
+    /// <summary>The code already paid a payment.</summary>
+    Used,
+
+    /// <summary>No such payment on this terminal.</summary>
+    NotFound,
+
+    /// <summary>The payment was not pending any more; <see cref="CodeResult.Payment"/> shows what it is now.</summary>
+    Rejected,
+}
+
+public sealed record CodeResult(CodeOutcome Outcome, Payment? Payment);
+
+public sealed record IssuedCode(string Code, DateTimeOffset ExpiresAt);
+
 public sealed class PaymentService(
     PaymentRepository repository,
     IOptions<PaymentOptions> options,
@@ -82,6 +104,74 @@ public sealed class PaymentService(
         return cancelled is not null
             ? new TransitionResult(TransitionOutcome.Done, cancelled)
             : await ExplainAsync(id, terminalId, cancellationToken);
+    }
+
+    /// <summary>A one-time code for the customer to show to a terminal's camera.</summary>
+    public IssuedCode IssueCustomerCode()
+    {
+        var expiresAt = Now.AddSeconds(_options.CustomerCodeSeconds);
+        // Random, not time-ordered: nothing about one code should hint at the next.
+        return new IssuedCode(CustomerCode.Create(Guid.NewGuid(), expiresAt, _options.TokenSecret), expiresAt);
+    }
+
+    /// <summary>Pays the terminal's pending payment with a code its camera read.</summary>
+    public async Task<CodeResult> PayWithCodeAsync(
+        Guid paymentId,
+        string terminalId,
+        string? code,
+        CancellationToken cancellationToken)
+    {
+        if (!CustomerCode.TryParse(code, _options.TokenSecret, out var codeId, out var expiresAt))
+        {
+            return new CodeResult(CodeOutcome.Invalid, null);
+        }
+
+        if (expiresAt <= Now)
+        {
+            return new CodeResult(CodeOutcome.Expired, null);
+        }
+
+        Payment? paid;
+        try
+        {
+            paid = await repository.MarkPaidWithCodeAsync(paymentId, terminalId, codeId, Now, cancellationToken);
+        }
+        catch (Npgsql.PostgresException ex) when (ex.SqlState == Npgsql.PostgresErrorCodes.UniqueViolation)
+        {
+            // The same code used twice at the same moment: the other use won.
+            return new CodeResult(CodeOutcome.Used, null);
+        }
+
+        if (paid is not null)
+        {
+            return new CodeResult(CodeOutcome.Paid, paid);
+        }
+
+        if (await repository.GetPaidWithCodeAsync(codeId, cancellationToken) is not null)
+        {
+            return new CodeResult(CodeOutcome.Used, null);
+        }
+
+        var explained = await ExplainAsync(paymentId, terminalId, cancellationToken);
+        return explained.Outcome == TransitionOutcome.NotFound
+            ? new CodeResult(CodeOutcome.NotFound, null)
+            : new CodeResult(CodeOutcome.Rejected, explained.Payment);
+    }
+
+    /// <summary>What became of a code: null for one this server did not issue.</summary>
+    public async Task<(string Status, Payment? Payment)?> GetCodeStatusAsync(string code, CancellationToken cancellationToken)
+    {
+        if (!CustomerCode.TryParse(code, _options.TokenSecret, out var codeId, out var expiresAt))
+        {
+            return null;
+        }
+
+        if (await repository.GetPaidWithCodeAsync(codeId, cancellationToken) is { } payment)
+        {
+            return ("Used", payment);
+        }
+
+        return (expiresAt <= Now ? "Expired" : "Unused", null);
     }
 
     public string PayUrl(Payment payment) =>

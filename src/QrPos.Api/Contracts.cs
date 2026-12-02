@@ -22,7 +22,8 @@ public sealed record PaymentResponse(
     DateTimeOffset ExpiresAt,
     DateTimeOffset? CompletedAt,
     int SecondsLeft,
-    string PayUrl);
+    string PayUrl,
+    string? PaidWith);
 
 /// <summary>What the customer's page sees: enough to check the amount and the reference, no internal ids.</summary>
 public sealed record PayPageResponse(
@@ -33,6 +34,20 @@ public sealed record PayPageResponse(
     string Status,
     DateTimeOffset ExpiresAt,
     int SecondsLeft);
+
+/// <summary>A customer's one-time code, shown as a QR code on the phone.</summary>
+public sealed record CustomerCodeResponse(string Code, DateTimeOffset ExpiresAt, int SecondsLeft);
+
+/// <summary>What the customer's phone learns about its code: "Unused", "Used" (with the payment) or "Expired".</summary>
+public sealed record CustomerCodeStatusResponse(
+    string Status,
+    string? Merchant,
+    string? Amount,
+    string? Currency,
+    string? Reference);
+
+/// <summary>Sent by the gateway when the terminal's camera read a customer's code.</summary>
+public sealed record PayWithCodeRequest(string? Code);
 
 public sealed record TerminalStateResponse(DateTimeOffset ServerTime, PaymentResponse? Payment);
 
@@ -52,7 +67,8 @@ public static class Responses
             payment.ExpiresAt,
             payment.CompletedAtAt(now),
             payment.SecondsLeftAt(now),
-            service.PayUrl(payment));
+            service.PayUrl(payment),
+            payment.PaidWith);
     }
 
     /// <summary>An RFC 9457 problem with a stable machine-readable code next to the human-readable text.</summary>

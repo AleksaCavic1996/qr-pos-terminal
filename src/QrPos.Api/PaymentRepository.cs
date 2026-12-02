@@ -37,7 +37,8 @@ public sealed class PaymentRepository(NpgsqlDataSource dataSource)
     private const string Columns = """
         id AS Id, terminal_id AS TerminalId, amount_minor AS AmountMinor, currency AS Currency,
         status AS Status, reference AS Reference, created_at AS CreatedAt, expires_at AS ExpiresAt,
-        completed_at AS CompletedAt, cancelled_by AS CancelledBy, request_hash AS RequestHash
+        completed_at AS CompletedAt, cancelled_by AS CancelledBy, request_hash AS RequestHash,
+        paid_with AS PaidWith
         """;
 
     private const string ExpireWhere = "status = 'Pending' AND expires_at <= @now";
@@ -145,11 +146,45 @@ public sealed class PaymentRepository(NpgsqlDataSource dataSource)
     public Task<Payment?> MarkPaidAsync(Guid id, DateTimeOffset now, CancellationToken cancellationToken) =>
         QueryAsync(
             ChangeWithEvent(
-                "UPDATE payments SET status = 'Paid', completed_at = @now WHERE id = @id AND status = 'Pending' AND expires_at > @now",
+                "UPDATE payments SET status = 'Paid', completed_at = @now, paid_with = 'link' WHERE id = @id AND status = 'Pending' AND expires_at > @now",
                 PaymentEvents.Captured,
                 occurredAt: "completed_at",
                 select: Columns),
             new { id, now },
+            cancellationToken);
+
+    /// <summary>
+    /// Pending to Paid with a customer code, for this terminal's payment only. One statement pays and
+    /// records the code: the code is written only for a payment that really changed, and its primary
+    /// key lets only one payment ever use it. Returns null when nothing changed. Two uses of the same
+    /// code at the same moment end in a unique violation for the second, which the caller reports as
+    /// a used code.
+    /// </summary>
+    public Task<Payment?> MarkPaidWithCodeAsync(
+        Guid id,
+        string terminalId,
+        Guid codeId,
+        DateTimeOffset now,
+        CancellationToken cancellationToken) =>
+        QueryAsync(
+            ChangeWithEvent(
+                """
+                UPDATE payments SET status = 'Paid', completed_at = @now, paid_with = 'code'
+                WHERE id = @id AND terminal_id = @terminalId AND status = 'Pending' AND expires_at > @now
+                  AND NOT EXISTS (SELECT 1 FROM customer_codes WHERE code_id = @codeId)
+                """,
+                PaymentEvents.Captured,
+                occurredAt: "completed_at",
+                select: Columns,
+                after: "used AS (INSERT INTO customer_codes (code_id, payment_id, used_at) SELECT @codeId, id, @now FROM changed)"),
+            new { id, terminalId, codeId, now },
+            cancellationToken);
+
+    /// <summary>The payment a customer code was used for, or null when it has not been used.</summary>
+    public async Task<Payment?> GetPaidWithCodeAsync(Guid codeId, CancellationToken cancellationToken) =>
+        await QueryAsync(
+            $"SELECT {Columns} FROM payments WHERE id = (SELECT payment_id FROM customer_codes WHERE code_id = @codeId)",
+            new { codeId },
             cancellationToken);
 
     /// <summary>Pending to Cancelled. With a terminal id, only that terminal's own payment is touched.</summary>
@@ -191,14 +226,15 @@ public sealed class PaymentRepository(NpgsqlDataSource dataSource)
     /// changed row and returns the result. PostgreSQL runs both data-modifying parts atomically.
     /// Needs the @now parameter.
     /// </summary>
-    private static string ChangeWithEvent(string change, string eventType, string occurredAt, string select) => $"""
+    private static string ChangeWithEvent(
+        string change, string eventType, string occurredAt, string select, string? after = null) => $"""
         WITH changed AS (
             {change}
             RETURNING *
         ), logged AS (
             INSERT INTO outbox_events (id, payment_id, event_type, amount_minor, currency, occurred_at, created_at, next_attempt_at)
             SELECT uuidv7(), id, '{eventType}', amount_minor, currency, {occurredAt}, @now, @now FROM changed
-        )
+        ){(after is null ? "" : ", " + after)}
         SELECT {select} FROM changed
         """;
 
@@ -224,6 +260,7 @@ public sealed class PaymentRepository(NpgsqlDataSource dataSource)
         public DateTime? CompletedAt { get; set; }
         public string? CancelledBy { get; set; }
         public string RequestHash { get; set; } = "";
+        public string? PaidWith { get; set; }
 
         public Payment ToPayment() => new(
             Id,
@@ -235,6 +272,7 @@ public sealed class PaymentRepository(NpgsqlDataSource dataSource)
             new DateTimeOffset(DateTime.SpecifyKind(CreatedAt, DateTimeKind.Utc)),
             new DateTimeOffset(DateTime.SpecifyKind(ExpiresAt, DateTimeKind.Utc)),
             CompletedAt is { } completed ? new DateTimeOffset(DateTime.SpecifyKind(completed, DateTimeKind.Utc)) : null,
-            CancelledBy);
+            CancelledBy,
+            PaidWith);
     }
 }

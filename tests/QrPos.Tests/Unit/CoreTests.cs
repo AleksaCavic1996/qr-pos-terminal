@@ -2,6 +2,45 @@ using QrPos.Core;
 
 namespace QrPos.Tests.Unit;
 
+public sealed class CustomerCodeTests
+{
+    private const string Secret = "unit-test-token-secret-0123456789abcdef";
+    private static readonly Guid Id = Guid.Parse("4f1d2c3b-5a69-4e7f-8a9b-0c1d2e3f4a5b");
+    private static readonly DateTimeOffset Expiry = new(2026, 12, 2, 20, 1, 0, TimeSpan.Zero);
+
+    [Fact]
+    public void Round_trip_with_or_without_the_prefix()
+    {
+        var code = CustomerCode.Create(Id, Expiry, Secret);
+
+        Assert.StartsWith(CustomerCode.QrPrefix, code);
+        Assert.True(CustomerCode.TryParse(code, Secret, out var id, out var expiresAt));
+        Assert.Equal((Id, Expiry), (id, expiresAt));
+        Assert.True(CustomerCode.TryParse(code[CustomerCode.QrPrefix.Length..], Secret, out _, out _));
+    }
+
+    [Fact]
+    public void A_payment_link_token_is_not_a_customer_code_and_the_other_way_round()
+    {
+        var paymentToken = PaymentToken.Create(Id, Expiry, Secret);
+        var customerToken = CustomerCode.Create(Id, Expiry, Secret)[CustomerCode.QrPrefix.Length..];
+
+        Assert.False(CustomerCode.TryParse(paymentToken, Secret, out _, out _));
+        Assert.False(CustomerCode.TryParse(CustomerCode.QrPrefix + paymentToken, Secret, out _, out _));
+        Assert.False(PaymentToken.TryParse(customerToken, Secret, out _, out _));
+    }
+
+    [Fact]
+    public void Another_secret_or_a_changed_character_invalidates_the_code()
+    {
+        var code = CustomerCode.Create(Id, Expiry, Secret);
+
+        Assert.False(CustomerCode.TryParse(code, Secret + "x", out _, out _));
+        var last = code[^1] == 'A' ? 'B' : 'A';
+        Assert.False(CustomerCode.TryParse(code[..^1] + last, Secret, out _, out _));
+    }
+}
+
 public sealed class PaymentTokenTests
 {
     private const string Secret = "unit-test-token-secret-0123456789abcdef";

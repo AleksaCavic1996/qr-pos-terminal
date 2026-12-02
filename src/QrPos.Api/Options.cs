@@ -11,6 +11,9 @@ public sealed class PaymentOptions
     /// <summary>How long a customer has to pay before the payment expires.</summary>
     public int LifetimeSeconds { get; set; } = 120;
 
+    /// <summary>How long a customer's own code (shown to the terminal's camera) can be used.</summary>
+    public int CustomerCodeSeconds { get; set; } = 60;
+
     /// <summary>How often overdue payments are marked expired. Zero turns the background sweep off.</summary>
     public int SweepIntervalSeconds { get; set; } = 5;
 

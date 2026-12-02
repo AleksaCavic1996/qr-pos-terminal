@@ -65,3 +65,30 @@ def test_outbox_queues_each_payment_once_and_survives_reopening(tmp_path):
     assert Outbox(path).pending() == ["a", "b"]
     outbox.remove("a")
     assert Outbox(path).pending() == ["b"]
+
+
+def test_a_customer_code_is_sent_in_a_signed_body():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["signature"] = request.headers["x-signature"]
+        seen["type"] = request.headers["content-type"]
+        seen["body"] = request.content
+        return httpx.Response(200, json={})
+
+    assert client(handler).pay_with_code("abc", "QRPOS-C:token") is None
+    path = "/api/terminal/payments/abc/pay-with-code"
+    assert seen["body"] == b'{"code": "QRPOS-C:token"}'
+    assert seen["type"] == "application/json"
+    assert seen["signature"] == sign(SECRET, "1794571200", "POST", path, seen["body"])
+
+
+@pytest.mark.parametrize("status,code", [(400, "invalid_code"), (409, "code_used"), (410, "code_expired"),
+                                         (409, "cancelled"), (404, "not_found")])
+def test_a_refused_customer_code_reports_the_reason(status, code):
+    assert client(lambda request: httpx.Response(status, json={"code": code})).pay_with_code("abc", "c") == code
+
+
+def test_a_server_error_on_a_customer_code_is_worth_retrying():
+    with pytest.raises(ApiUnavailable):
+        client(lambda request: httpx.Response(503)).pay_with_code("abc", "c")

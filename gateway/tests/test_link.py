@@ -100,3 +100,14 @@ def test_concurrent_senders_do_not_interleave(rig):
         t.join()
     assert results == [True] * 8
     assert len(device.handled) == 8
+
+
+def test_a_scanned_code_is_acknowledged_and_reported_once(rig):
+    link, device, _ = rig
+    scans: list[str] = []
+    link.set_scan_handler(scans.append)
+    link.handshake()
+    device.emit({"t": "scan", "s": 7, "c": "QRPOS-C:abc"})
+    device.emit({"t": "scan", "s": 7, "c": "QRPOS-C:abc"})    # repeated until acknowledged
+    assert wait_for(lambda: len([m for m in device.received if m["t"] == "ack" and m["s"] == 7]) == 2)
+    assert scans == ["QRPOS-C:abc"]

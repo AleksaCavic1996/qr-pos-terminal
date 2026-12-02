@@ -30,6 +30,7 @@ class Settings:
     result_seconds: float = 8.0       # how long "paid / expired / cancelled" stays on the screen
     ping_seconds: float = 3.0         # keep-alive when the screen does not change
     api_failures_before_error: int = 3
+    notice_seconds: float = 3.0       # how long a refused customer code is explained on the screen
 
     @classmethod
     def load(cls, env_file: Path | None = None) -> "Settings":

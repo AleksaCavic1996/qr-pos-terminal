@@ -19,7 +19,7 @@ Every message has a type `t`. Messages that need delivery carry a sequence numbe
 ## Delivery
 
 - The sender repeats a message until it gets `{"t":"ack","s":<same s>}` (gateway: 3 tries,
-  1.5 s apart; device button events: 6 tries, 0.5 s apart).
+  1.5 s apart; device events `btn` and `scan`: 6 tries, 0.5 s apart).
 - The receiver acknowledges every intact message, but acts only once per sequence number.
   A repeat therefore means "your acknowledgement was lost" and causes no second action.
 - If the gateway runs out of tries it drops the session and starts again with `hello`.
@@ -28,7 +28,7 @@ Every message has a type `t`. Messages that need delivery carry a sequence numbe
 
 | `t` | Fields | Meaning |
 |---|---|---|
-| `hello` | `v` | Starts a session. The terminal answers with its own `hello` (`v`, `fw`, `id`, `scr`) instead of an ack and forgets the previous sequence number. |
+| `hello` | `v` | Starts a session. The terminal answers with its own `hello` (`v`, `fw`, `id`, `scr`, `cam`: whether the camera works) instead of an ack and forgets the previous sequence number. |
 | `qr` | `n`, `d`, `amt`, `cur`, `ref`, `ttl` | Show a payment. `n` is the modules per side, `d` the modules as bits (row by row, most significant bit first) in base64. `ttl` is the seconds left; the terminal only counts down, it never decides that a payment expired. |
 | `st` | `k`, `l` | Show a status screen. `k` is `idle`, `paid`, `expired`, `cancelled` or `error`; `l` is up to three text lines. |
 | `ping` | | Keep-alive. The terminal shows "no link" after 10 s without an intact frame. |
@@ -41,6 +41,7 @@ Every message has a type `t`. Messages that need delivery carry a sequence numbe
 |---|---|---|
 | `boot` | `v`, `fw`, `id` | Sent every 2 s while there is no session: after power-up, a reset, or a lost link. |
 | `btn` | | The button was pressed. What it means is the gateway's decision (today: cancel the shown payment). |
+| `scan` | `c` | The camera read a customer's code while a payment was on the screen. `c` is the text of the QR code; only codes starting with `QRPOS-C:` are sent, and the same code is not sent again for 4 s. The gateway pays the shown payment with it, and answers with the next screen (paid, or why not). |
 | `ack` | | Acknowledges the message with the same `s`. |
 
 ## Why the QR code travels as modules

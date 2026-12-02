@@ -25,6 +25,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         link = SerialLink(settings.serial_port)
         controller = Controller(link, api, outbox, settings)
         link.set_button_handler(controller.on_button)
+        link.set_scan_handler(controller.on_scan)
         app.state.controller = controller
         app.state.link = link
         link.start()

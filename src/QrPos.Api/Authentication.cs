@@ -90,10 +90,13 @@ public sealed class TerminalSignatureFilter(TerminalRegistry terminals, TimeProv
         var request = context.HttpContext.Request;
         var terminal = terminals.Find(request.Headers[TerminalHeader].ToString());
 
+        // Buffered and rewound, so the endpoint can read the body again after the check.
+        request.EnableBuffering(MaxBodyBytes);
         using var body = new MemoryStream();
         if (request.ContentLength is null or <= MaxBodyBytes)
         {
             await request.Body.CopyToAsync(body, context.HttpContext.RequestAborted);
+            request.Body.Position = 0;
         }
 
         var valid = terminal is not null && RequestSignature.IsValid(

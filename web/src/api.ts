@@ -16,6 +16,8 @@ export interface Payment {
   completedAt: string | null;
   secondsLeft: number;
   payUrl: string;
+  /** How a paid payment was paid: the customer scanned the terminal, or the terminal scanned the customer. */
+  paidWith?: 'link' | 'code' | null;
 }
 
 export interface PayPage {
@@ -36,6 +38,22 @@ export interface Terminal {
 export interface Login {
   token: string;
   expiresAt: string;
+}
+
+/** A customer's one-time code; `code` is the text for the QR code. */
+export interface CustomerCode {
+  code: string;
+  expiresAt: string;
+  secondsLeft: number;
+}
+
+/** What became of a customer's code. The payment fields are set once it was used. */
+export interface CodeStatus {
+  status: 'Unused' | 'Used' | 'Expired';
+  merchant?: string | null;
+  amount?: string | null;
+  currency?: string | null;
+  reference?: string | null;
 }
 
 /** `status` 0 means the request never got an answer (no network, API down). */
@@ -96,6 +114,10 @@ export const api = {
     request<Payment>(`/api/payments/${id}/cancel`, { method: 'POST' }, token),
 
   payPage: (payToken: string) => request<PayPage>(`/api/pay/${encodeURIComponent(payToken)}`),
+
+  issueCode: () => request<CustomerCode>('/api/customer/codes', { method: 'POST' }),
+
+  codeStatus: (token: string) => request<CodeStatus>(`/api/customer/codes/${encodeURIComponent(token)}`),
 
   confirm: (payToken: string) =>
     request<{ status: PaymentStatus }>(`/api/pay/${encodeURIComponent(payToken)}/confirm`, { method: 'POST' }),

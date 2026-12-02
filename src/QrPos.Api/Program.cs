@@ -111,6 +111,7 @@ app.MapHealthChecks("/health/ready", new HealthCheckOptions { Predicate = check 
 app.MapCashierEndpoints();
 app.MapTerminalEndpoints();
 app.MapPayEndpoints();
+app.MapCustomerEndpoints();
 
 await app.RunAsync();
 

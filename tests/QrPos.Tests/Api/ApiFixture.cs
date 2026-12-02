@@ -151,15 +151,35 @@ public sealed class ApiFixture : IAsyncLifetime
         string path,
         string? secret = null,
         DateTimeOffset? at = null,
-        string? signedPath = null)
+        string? signedPath = null,
+        byte[]? body = null,
+        byte[]? signedBody = null)
     {
         var timestamp = (at ?? Clock.GetUtcNow()).ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
         var request = new HttpRequestMessage(method, path);
         request.Headers.Add(TerminalSignatureFilter.TerminalHeader, terminal.Id);
         request.Headers.Add(TerminalSignatureFilter.TimestampHeader, timestamp);
         request.Headers.Add(TerminalSignatureFilter.SignatureHeader,
-            RequestSignature.Compute(secret ?? terminal.Secret, timestamp, method.Method, signedPath ?? path, []));
+            RequestSignature.Compute(secret ?? terminal.Secret, timestamp, method.Method, signedPath ?? path, signedBody ?? body ?? []));
+        if (body is not null)
+        {
+            request.Content = new ByteArrayContent(body);
+            request.Content.Headers.ContentType = new("application/json");
+        }
+
         return request;
+    }
+
+    /// <summary>The gateway's call when the terminal's camera read a code, signed with the body.</summary>
+    public HttpRequestMessage PayWithCode(TestTerminal terminal, Guid paymentId, string code) =>
+        Signed(terminal, HttpMethod.Post, $"/api/terminal/payments/{paymentId}/pay-with-code",
+            body: System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { code })));
+
+    public async Task<string> IssueCodeAsync()
+    {
+        using var response = await Anonymous().PostAsync("/api/customer/codes", null);
+        response.EnsureSuccessStatusCode();
+        return (await response.Content.ReadFromJsonAsync<CustomerCodeResponse>())!.Code;
     }
 
     public static string TokenOf(PaymentResponse payment) => payment.PayUrl[PayUrlBase.Length..];

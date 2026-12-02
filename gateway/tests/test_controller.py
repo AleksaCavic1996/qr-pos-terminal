@@ -32,6 +32,8 @@ class FakeApi:
         self.rejected = False
         self.cancelled: list[str] = []
         self.cancel_result = True
+        self.codes: list[tuple[str, str]] = []
+        self.code_refusal: str | None = None
 
     def _check(self):
         if self.rejected:
@@ -49,6 +51,13 @@ class FakeApi:
         if self.cancel_result:
             self.state = state(payment("Cancelled", payment_id, completed=NOW))
         return self.cancel_result
+
+    def pay_with_code(self, payment_id, code):
+        self._check()
+        self.codes.append((payment_id, code))
+        if self.code_refusal is None:
+            self.state = state(payment("Paid", payment_id, completed=NOW))
+        return self.code_refusal
 
 
 # ---- desired_screen: a pure function --------------------------------------
@@ -212,3 +221,54 @@ def test_a_restarted_device_gets_its_screen_again(rig):
     controller.step()
 
     assert shown(device) == ["qr", "qr"]
+
+
+# ---- customer codes read by the camera ---------------------------------------
+
+def test_a_customer_code_pays_the_payment_on_the_screen(rig):
+    controller, device, api, _, _ = rig
+    api.state = state(payment())
+    controller.step()
+
+    controller.on_scan("QRPOS-C:token")
+    controller.step()
+
+    assert api.codes == [("p-1", "QRPOS-C:token")]
+    assert shown(device) == ["qr", "paid"]
+
+
+def test_other_qr_codes_and_codes_without_a_payment_are_ignored(rig):
+    controller, _, api, _, _ = rig
+    controller.step()
+    controller.on_scan("QRPOS-C:token")            # nothing to pay
+    api.state = state(payment())
+    controller.step()
+    controller.on_scan("https://example.com/menu")  # not a customer code
+    controller.step()
+    assert api.codes == []
+
+
+def test_a_refused_code_is_explained_then_the_qr_code_returns(rig):
+    controller, device, api, _, _ = rig
+    controller._settings = Settings(**{**controller._settings.__dict__, "notice_seconds": 0.2})
+    api.state = state(payment())
+    api.code_refusal = "code_used"
+    controller.step()
+
+    controller.on_scan("QRPOS-C:token")
+    controller.step()
+    assert device.handled[-1]["l"] == ["Kod je vec", "iskoriscen"]
+
+    time.sleep(0.25)
+    controller.step()
+    assert shown(device) == ["qr", "error", "qr"]
+
+
+def test_a_code_read_while_the_api_is_away_says_so(rig):
+    controller, device, api, _, _ = rig
+    api.state = state(payment())
+    controller.step()
+    api.down = True
+    controller.on_scan("QRPOS-C:token")
+    controller.step()      # one failed state call is only a hiccup, but the code still gets its answer
+    assert device.handled[-1]["l"] == ["Nema veze", "sa serverom"]

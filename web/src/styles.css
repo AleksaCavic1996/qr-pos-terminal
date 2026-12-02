@@ -140,3 +140,9 @@ button.link { padding: 0.2rem 0; background: none; border: none; color: var(--ac
 .result-good { background: var(--good-bg); color: var(--good); }
 .result-warn { background: var(--warn-bg); color: var(--warn); }
 .result-bad { background: var(--bad-bg); color: var(--bad); }
+
+/* The customer's own code. White around it whatever the theme: the terminal's camera needs contrast. */
+.customer-code { display: block; width: 100%; max-width: 320px; margin: 0.5rem auto; background: #fff; border-radius: 12px; image-rendering: pixelated; }
+
+.status-cell { display: inline-flex; align-items: center; gap: 0.4rem; }
+.small { font-size: 0.8em; }

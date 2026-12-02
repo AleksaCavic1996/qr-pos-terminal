@@ -45,6 +45,10 @@ def raw_exec(ser: serial.Serial, code: str, timeout: float = 10.0) -> str:
 
 def enter_raw_repl(ser: serial.Serial) -> None:
     time.sleep(3.0)                            # opening the port resets the board
+    # A newline first: a gateway that was killed mid-frame leaves half a line in the board's
+    # buffer, and our first frame would be glued to it and ignored.
+    ser.write(b"\n")
+    time.sleep(0.2)
     # Stop the terminal program if it is running. It reads the port itself, so Ctrl-C does
     # not reach the interpreter: open a session and send the protocol's exit message.
     for body in (b'{"t":"hello","s":1,"v":1}', b'{"t":"exit","s":2}'):

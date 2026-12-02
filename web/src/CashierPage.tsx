@@ -247,7 +247,7 @@ function Till({ token, onSignOut }: { token: string; onSignOut: () => void }) {
               <p><StatusBadge status={active.status} /> <span className="muted">Ref {active.reference}</span></p>
               {active.status === 'Pending' ? (
                 <>
-                  <p className="muted">Kupac skenira QR kod na terminalu. Preostalo {clock(left)}.</p>
+                  <p className="muted">Kupac skenira QR kod na terminalu ili pokazuje svoj kod kameri. Preostalo {clock(left)}.</p>
                   <button className="danger" onClick={cancel} disabled={busy}>Otkaži plaćanje</button>
                 </>
               ) : (
@@ -264,7 +264,10 @@ function Till({ token, onSignOut }: { token: string; onSignOut: () => void }) {
                 <span className="time">{new Date(p.createdAt).toLocaleTimeString('sr-Latn-RS', { hour: '2-digit', minute: '2-digit' })}</span>
                 <span className="recent-amount">{formatAmount(p.amount)} {p.currency}</span>
                 <span className="muted">{p.reference}</span>
-                <StatusBadge status={p.status} />
+                <span className="status-cell">
+                  {p.paidWith === 'code' && <span className="muted small">kodom</span>}
+                  <StatusBadge status={p.status} />
+                </span>
               </li>
             ))}
           </ul>

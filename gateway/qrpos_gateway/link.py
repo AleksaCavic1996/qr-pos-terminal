@@ -54,6 +54,7 @@ class SerialLink:
     ) -> None:
         self._factory = serial_factory or (lambda: _open_serial(port, baudrate))
         self._on_button = on_button
+        self._on_scan: Callable[[str], None] | None = None
         self._ack_timeout = ack_timeout
         self._retries = retries
         self._reopen_delay = reopen_delay
@@ -66,6 +67,7 @@ class SerialLink:
         self._waiters: dict[int, _Waiter] = {}
         self._seq = 0
         self._last_btn_seq: int | None = None
+        self._last_scan_seq: int | None = None
 
         self.connected = False               # handshake done and the last send was acknowledged
         self.device: dict = {}
@@ -77,6 +79,10 @@ class SerialLink:
     def set_button_handler(self, handler: Callable[[], None]) -> None:
         """The handler runs on the reader thread, so it must return quickly."""
         self._on_button = handler
+
+    def set_scan_handler(self, handler: Callable[[str], None]) -> None:
+        """Called with the text of a QR code the terminal's camera read. Runs on the reader thread."""
+        self._on_scan = handler
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._reader, name="serial-link", daemon=True)
@@ -96,8 +102,9 @@ class SerialLink:
         if reply is None or reply.get("t") != "hello":
             self.connected = False
             return False
-        self.device = {k: reply.get(k) for k in ("id", "fw", "v")}
+        self.device = {k: reply.get(k) for k in ("id", "fw", "v", "cam")}
         self._last_btn_seq = None
+        self._last_scan_seq = None
         self.connected = True
         log.info("terminal connected: id=%s fw=%s", self.device.get("id"), self.device.get("fw"))
         return True
@@ -200,6 +207,14 @@ class SerialLink:
                 self._last_btn_seq = msg.get("s")
                 if self._on_button is not None:
                     self._on_button()
+        elif kind == "scan":
+            # The camera read a QR code. Same delivery rules as the button: acknowledged, and
+            # resent by the device until it is, so a repeated sequence number is dropped.
+            self._write(protocol.encode({"t": "ack", "s": msg.get("s")}))
+            if msg.get("s") != self._last_scan_seq:
+                self._last_scan_seq = msg.get("s")
+                if self._on_scan is not None and isinstance(msg.get("c"), str):
+                    self._on_scan(msg["c"])
         elif kind == "boot":
             # The device (re)started and has forgotten its screen: a new session is needed.
             if self.connected:

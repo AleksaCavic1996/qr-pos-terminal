@@ -100,6 +100,68 @@ public static class Endpoints
         group.MapPost("payments/{id:guid}/cancel", (
             Guid id, HttpContext http, PaymentService service, CancellationToken cancellationToken) =>
             CancelAsync(service, id, "terminal", TerminalSignatureFilter.Terminal(http).Id, cancellationToken));
+
+        // The terminal's camera read a customer's code while this payment was on the screen.
+        // The body is read here and not bound as a parameter: binding would run before the
+        // signature filter and leave it nothing to check.
+        group.MapPost("payments/{id:guid}/pay-with-code", async (
+            Guid id, HttpContext http, PaymentService service, CancellationToken cancellationToken) =>
+        {
+            PayWithCodeRequest? request;
+            try
+            {
+                request = await http.Request.ReadFromJsonAsync<PayWithCodeRequest>(cancellationToken);
+            }
+            catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidOperationException)
+            {
+                request = null;
+            }
+
+            var result = await service.PayWithCodeAsync(id, TerminalSignatureFilter.Terminal(http).Id, request?.Code, cancellationToken);
+            return result.Outcome switch
+            {
+                CodeOutcome.Paid => Results.Ok(result.Payment!.ToResponse(service)),
+                CodeOutcome.Invalid => Responses.Problem(StatusCodes.Status400BadRequest, "invalid_code", "Not a valid customer code."),
+                CodeOutcome.Expired => Responses.Problem(StatusCodes.Status410Gone, "code_expired", "The customer code has expired."),
+                CodeOutcome.Used => Responses.Problem(StatusCodes.Status409Conflict, "code_used", "The customer code was already used."),
+                CodeOutcome.NotFound => Responses.Problem(StatusCodes.Status404NotFound, "not_found", "No such payment."),
+                _ => Responses.NotPending(result.Payment!, service.Now),
+            };
+        });
+    }
+
+    /// <summary>
+    /// The customer's own code, for the terminal's camera. No login: in this simulation the code
+    /// stands for the customer's wallet. Limited per address like the customer's payment page.
+    /// </summary>
+    public static void MapCustomerEndpoints(this IEndpointRouteBuilder app)
+    {
+        var group = app.MapGroup("/api/customer/codes").RequireRateLimiting(PayRateLimit);
+
+        group.MapPost("", (PaymentService service) =>
+        {
+            var issued = service.IssueCustomerCode();
+            return Results.Ok(new CustomerCodeResponse(
+                issued.Code, issued.ExpiresAt, (int)Math.Ceiling((issued.ExpiresAt - service.Now).TotalSeconds)));
+        });
+
+        // The phone asks whether its code was used, to show the customer what they paid for.
+        group.MapGet("{code}", async (
+            string code, PaymentService service, TerminalRegistry terminals, CancellationToken cancellationToken) =>
+        {
+            if (await service.GetCodeStatusAsync(code, cancellationToken) is not { } status)
+            {
+                return Responses.Problem(StatusCodes.Status404NotFound, "unknown_code", "This code is not valid.");
+            }
+
+            var payment = status.Payment;
+            return Results.Ok(new CustomerCodeStatusResponse(
+                status.Status,
+                payment is null ? null : terminals.Find(payment.TerminalId)?.Name ?? payment.TerminalId,
+                payment is null ? null : Money.Format(payment.AmountMinor),
+                payment?.Currency,
+                payment?.Reference));
+        });
     }
 
     /// <summary>The customer's page: opened from the QR code, no login. The signed token is the only credential.</summary>

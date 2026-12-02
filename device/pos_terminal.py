@@ -1,7 +1,7 @@
 """QR POS terminal, device side (MaixPy / MicroPython on a Sipeed Maix Dock, K210).
 
 The board is a dumb terminal: it shows what the gateway tells it to show and reports
-button presses. It talks to the gateway over the USB serial port, which is also the
+button presses and the customer codes its camera reads. It talks to the gateway over the USB serial port, which is also the
 MicroPython REPL port, so every protocol line carries a marker and a checksum and
 everything else on the wire (boot banner, driver logs) is ignored by the other side.
 
@@ -9,6 +9,11 @@ Frame:  @@<json>*<crc32 of json, 8 hex digits>\n      (see docs/protocol.md)
 """
 import gc
 import time
+
+try:
+    import sensor
+except ImportError:      # a board without the camera driver still works as a display
+    sensor = None
 
 import image
 import lcd
@@ -20,7 +25,7 @@ from machine import UART
 from Maix import GPIO
 
 PROTO = 1
-FW = "0.1.0"
+FW = "0.2.0"
 
 LINK_TIMEOUT_MS = 10000   # no valid frame for this long: show "no link"
 BOOT_ANNOUNCE_MS = 2000   # how often an unlinked device announces itself
@@ -29,6 +34,12 @@ BTN_DEBOUNCE_MS = 40
 BTN_RESEND_MS = 500
 BTN_MAX_TRIES = 6
 MAX_LINE = 2048
+
+# Customer codes: while a payment's QR code is on the screen, the camera looks for a code the
+# customer shows from a phone. Only codes with this prefix are reported; any other QR code in
+# view is ignored. The same code is not reported again for a few seconds.
+CODE_PREFIX = "QRPOS-C:"
+SCAN_REPEAT_MS = 4000
 
 W = 320
 H = 240
@@ -93,6 +104,10 @@ class Terminal:
         self.last_seq = None      # last gateway sequence number handled
         self.ev_seq = 0
         self.pending_ev = None    # button event waiting for the gateway's ack
+        self.pending_scan = None  # customer code waiting for the gateway's ack
+        self.last_code = None
+        self.last_code_at = now
+        self.camera = False
 
         self.screen = "boot"
         self.deadline = None      # ticks when the shown payment expires
@@ -132,6 +147,8 @@ class Terminal:
         if t == "ack":
             if self.pending_ev and self.pending_ev["s"] == seq:
                 self.pending_ev = None
+            if self.pending_scan and self.pending_scan["s"] == seq:
+                self.pending_scan = None
             return
 
         if t == "hello":
@@ -139,7 +156,7 @@ class Terminal:
             self.linked = True
             self.last_seq = None
             self.send({"t": "hello", "s": seq, "v": PROTO, "fw": FW, "id": self.device_id,
-                       "scr": self.screen})
+                       "scr": self.screen, "cam": self.camera})
             return
 
         if t == "dbg":
@@ -230,6 +247,8 @@ class Terminal:
         img.draw_string(TEXT_X, 42, amount, color=BLACK, scale=scale)
         img.draw_string(TEXT_X, 76, str(msg.get("cur", "")), color=BLACK, scale=2)
         img.draw_string(TEXT_X, 116, "Ref " + str(msg.get("ref", "")), color=GREY, scale=1)
+        if self.camera:
+            img.draw_string(TEXT_X, 130, "ili svoj kod", color=GREY, scale=1)
         img.draw_string(TEXT_X, 196, "Dugme:", color=GREY, scale=1)
         img.draw_string(TEXT_X, 210, "otkazi", color=GREY, scale=1)
 
@@ -277,6 +296,57 @@ class Terminal:
                 ev["next"] = time.ticks_add(now, BTN_RESEND_MS)
                 self.send({"t": "btn", "s": ev["s"]})
 
+    # ---- camera -----------------------------------------------------------
+
+    def init_camera(self):
+        if sensor is None:
+            return
+        try:
+            sensor.reset()
+            sensor.set_pixformat(sensor.GRAYSCALE)   # QR decoding needs no colour, and it halves memory
+            sensor.set_framesize(sensor.QVGA)
+            sensor.run(1)
+            sensor.skip_frames(10)
+            self.camera = True
+        except Exception as e:
+            print("camera not available:", e)
+
+    def poll_camera(self, now):
+        """One frame per call, only while a payment's QR code is shown. Decoding takes up to about
+        150 ms, so the loop slows down while scanning; the serial port and the button still get
+        their turn between frames."""
+        if not self.camera or self.screen != "qr" or not self.linked:
+            return
+        try:
+            codes = sensor.snapshot().find_qrcodes()
+        except Exception:
+            return
+        for c in codes:
+            text = c.payload()
+            if not text.startswith(CODE_PREFIX):
+                continue
+            if text == self.last_code and time.ticks_diff(now, self.last_code_at) < SCAN_REPEAT_MS:
+                continue
+            self.last_code = text
+            self.last_code_at = now
+            self.ev_seq += 1
+            self.pending_scan = {"s": self.ev_seq, "c": text, "tries": 0, "next": now}
+            # Feedback at once; the gateway's answer (paid, or why not) replaces this screen.
+            self.img.draw_rectangle(TEXT_X, 180, W - TEXT_X, 12, color=WHITE, fill=True)
+            self.img.draw_string(TEXT_X, 180, "Proveravam...", color=BLACK, scale=1)
+            lcd.display(self.img)
+            break
+
+    def resend_scan(self, now):
+        ev = self.pending_scan
+        if ev and time.ticks_diff(now, ev["next"]) >= 0:
+            if ev["tries"] >= BTN_MAX_TRIES:
+                self.pending_scan = None
+            else:
+                ev["tries"] += 1
+                ev["next"] = time.ticks_add(now, BTN_RESEND_MS)
+                self.send({"t": "scan", "s": ev["s"], "c": ev["c"]})
+
     # ---- link supervision -------------------------------------------------
 
     def poll_link(self, now):
@@ -284,6 +354,7 @@ class Terminal:
             if time.ticks_diff(now, self.last_rx) > LINK_TIMEOUT_MS:
                 self.linked = False
                 self.pending_ev = None
+                self.pending_scan = None
                 self.show_status("offline", ["Posrednik ne odgovara"])
                 self.next_announce = now
         elif time.ticks_diff(now, self.next_announce) >= 0:
@@ -293,10 +364,13 @@ class Terminal:
     def run(self):
         lcd.init()
         self.show_status("boot", ["Cekam posrednik..."])
+        self.init_camera()
         while True:
             self.poll_rx()
             now = time.ticks_ms()
             self.poll_button(now)
+            self.poll_camera(now)
+            self.resend_scan(now)
             self.poll_link(now)
             self.update_countdown()
             time.sleep_ms(5)

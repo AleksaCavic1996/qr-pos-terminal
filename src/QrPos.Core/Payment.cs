@@ -22,7 +22,8 @@ public sealed record Payment(
     DateTimeOffset CreatedAt,
     DateTimeOffset ExpiresAt,
     DateTimeOffset? CompletedAt,
-    string? CancelledBy)
+    string? CancelledBy,
+    string? PaidWith = null)
 {
     /// <summary>
     /// The status as of <paramref name="now"/>. A pending payment past its deadline is expired

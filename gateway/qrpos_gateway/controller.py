@@ -1,7 +1,8 @@
 """Keeps the terminal's screen in step with the payment API.
 
-One loop, once a second: deliver queued cancellations, ask the API what the terminal should
-show, and send a screen only when it differs from the one already shown. The API is the single
+One loop, once a second: deliver queued cancellations and a customer code the camera read, ask
+the API what the terminal should show, and send a screen only when it differs from the one
+already shown. The API is the single
 source of truth; the gateway holds no payment state of its own beyond the cancel outbox.
 """
 from __future__ import annotations
@@ -20,6 +21,18 @@ from .outbox import Outbox
 from .qr import qr_fields
 
 log = logging.getLogger("qrpos.controller")
+
+# Text in front of a customer's code (QrPos.Core.CustomerCode.QrPrefix). Any other QR code the
+# camera sees is ignored.
+CUSTOMER_CODE_PREFIX = "QRPOS-C:"
+
+# Why a customer code was refused, in at most two short lines for the terminal's screen.
+CODE_REFUSALS = {
+    "invalid_code": ["Kod nije vazeci"],
+    "code_used": ["Kod je vec", "iskoriscen"],
+    "code_expired": ["Kod je istekao"],
+    "unreachable": ["Nema veze", "sa serverom"],
+}
 
 
 @dataclass(frozen=True)
@@ -79,6 +92,8 @@ class Controller:
         self._shown: tuple | None = None          # key of the screen the device confirmed
         self._last_sent = 0.0
         self._pending_id: str | None = None        # the payment the QR code on the screen belongs to
+        self._scanned: tuple[str, str] | None = None   # (payment id, customer code) waiting to be sent
+        self._notice: tuple[Screen, float] | None = None   # a refusal on screen, until monotonic time
         self._api_failures = 0
         self.api_ok = False
         self.last_api_error: str | None = None
@@ -115,6 +130,17 @@ class Controller:
         log.info("cancel requested on the terminal for payment %s", pid)
         self._wake.set()
 
+    def on_scan(self, text: str) -> None:
+        """The camera read a QR code. Called on the reader thread, so it only records the code.
+        Codes are not queued like cancellations: a customer code lives for a minute, and a
+        customer whose payment did not go through simply shows it again."""
+        pid = self._pending_id
+        if pid is None or not text.startswith(CUSTOMER_CODE_PREFIX):
+            return
+        self._scanned = (pid, text)
+        log.info("customer code read for payment %s", pid)
+        self._wake.set()
+
     # ---- one iteration ------------------------------------------------------
 
     def step(self) -> None:
@@ -122,6 +148,7 @@ class Controller:
             self._shown = None      # a freshly started device shows its boot screen
 
         self._deliver_cancellations()
+        self._deliver_scan()
         screen = self._decide()
         if screen is not None:
             self._show(screen)
@@ -136,6 +163,24 @@ class Controller:
             self._outbox.remove(pid)
             log.info("cancel for %s %s", pid, "accepted" if cancelled else "no longer needed")
 
+    def _deliver_scan(self) -> None:
+        scanned, self._scanned = self._scanned, None
+        if scanned is None:
+            return
+        pid, code = scanned
+        try:
+            refusal = self._api.pay_with_code(pid, code)
+        except (ApiUnavailable, ApiRejected) as exc:
+            log.warning("customer code for %s not delivered: %s", pid, exc)
+            refusal = "unreachable"
+        if refusal is None:
+            log.info("payment %s paid with a customer code", pid)
+            return
+        log.info("customer code for %s refused: %s", pid, refusal)
+        lines = CODE_REFUSALS.get(refusal, ["Kod odbijen"])
+        screen = Screen(("notice", pid, time.monotonic()), {"t": "st", "k": "error", "l": lines})
+        self._notice = (screen, time.monotonic() + self._settings.notice_seconds)
+
     def _decide(self) -> Screen | None:
         try:
             state = self._api.get_state()
@@ -149,6 +194,9 @@ class Controller:
                 if pid is not None and pid in self._outbox.pending():
                     # Cancel pressed while the API is briefly away: still hide the QR code now.
                     return Screen(("cancelling", pid), {"t": "st", "k": "cancelled", "l": ["Saljem serveru..."]})
+                notice = self._notice
+                if notice is not None and time.monotonic() < notice[1]:
+                    return notice[0]    # a code that could not be delivered still gets its answer
                 return None         # a short hiccup: leave the screen as it is
             self._pending_id = None
             return Screen(("error", "unreachable"), {"t": "st", "k": "error", "l": ["Nema veze", "sa serverom"]})
@@ -161,7 +209,16 @@ class Controller:
 
         payment = state.get("payment")
         self._pending_id = payment["id"] if payment and payment["status"] == "Pending" else None
-        return desired_screen(state, set(self._outbox.pending()), self._settings.result_seconds)
+        screen = desired_screen(state, set(self._outbox.pending()), self._settings.result_seconds)
+
+        # A refused code is explained for a few seconds, then the QR code comes back on its own,
+        # because its screen key differs from the notice's. Anything else (paid, cancelled) wins at once.
+        notice = self._notice
+        if notice is not None:
+            if time.monotonic() < notice[1] and screen.key == ("qr", notice[0].key[1]):
+                return notice[0]
+            self._notice = None
+        return screen
 
     def _note_api_failure(self, error: str) -> None:
         if self.api_ok or self._api_failures == 0:
