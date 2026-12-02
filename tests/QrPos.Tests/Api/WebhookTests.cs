@@ -1,3 +1,4 @@
+using System.Net.Http.Json;
 using System.Net;
 using QrPos.Api;
 using QrPos.Core;
@@ -41,6 +42,19 @@ public sealed class WebhookTests(ApiFixture api)
         await api.Dispatcher.DispatchDueAsync(Ct);
         Assert.Equal(2, api.Receiver.For(payment.Id).Count);
         Assert.All(await api.Dispatcher.ListForPaymentAsync(payment.Id, Ct), e => Assert.NotNull(e.DeliveredAt));
+    }
+
+    [Fact]
+    public async Task The_scheduled_background_pass_expires_overdue_payments_and_delivers_their_events()
+    {
+        var payment = await api.CreateAsync(api.NextTerminal(), "99.00");
+        api.Clock.Advance(TimeSpan.FromSeconds(ApiFixture.LifetimeSeconds + 1));
+
+        await BackgroundPass.RunAsync(api.Factory.Services, Ct);
+
+        var read = (await api.Cashier().GetFromJsonAsync<PaymentResponse>($"/api/payments/{payment.Id}", Ct))!;
+        Assert.Equal("Expired", read.Status);
+        Assert.Equal([PaymentEvents.Authorized, PaymentEvents.Failed], api.Receiver.For(payment.Id).Select(d => d.Type).Order());
     }
 
     [Fact]

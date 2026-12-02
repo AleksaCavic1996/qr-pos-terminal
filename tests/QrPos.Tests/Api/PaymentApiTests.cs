@@ -179,6 +179,33 @@ public sealed class PaymentApiTests(ApiFixture api)
     }
 
     [Fact]
+    public async Task Behind_the_proxy_sign_in_is_limited_per_caller_and_the_caller_cannot_pick_its_address()
+    {
+        // The proxy appends the real caller as the last entry; anything before it came from the client.
+        async Task<HttpStatusCode> AttemptAsync(string forwardedFor)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/auth/login")
+            {
+                Content = JsonContent.Create(new LoginRequest("guess")),
+            };
+            request.Headers.Add("X-Forwarded-For", forwardedFor);
+            using var response = await api.Anonymous().SendAsync(request, Ct);
+            return response.StatusCode;
+        }
+
+        for (var i = 0; i < 5; i++)
+        {
+            Assert.Equal(HttpStatusCode.Unauthorized, await AttemptAsync("203.0.113.10"));
+        }
+
+        Assert.Equal(HttpStatusCode.TooManyRequests, await AttemptAsync("203.0.113.10"));
+        // A made-up address in front of the real one does not open a fresh bucket.
+        Assert.Equal(HttpStatusCode.TooManyRequests, await AttemptAsync("198.51.100.7, 203.0.113.10"));
+        // Another caller has its own limit.
+        Assert.Equal(HttpStatusCode.Unauthorized, await AttemptAsync("203.0.113.11"));
+    }
+
+    [Fact]
     public async Task The_cashier_lists_terminals_and_recent_payments_newest_first()
     {
         var terminal = api.NextTerminal();

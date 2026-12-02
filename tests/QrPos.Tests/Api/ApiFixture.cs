@@ -70,6 +70,8 @@ public sealed class ApiFixture : IAsyncLifetime
             // The test server has no client address, so all tests share one rate-limit bucket.
             // The customer-page limit is lifted; the sign-in limit keeps its default and has its own test.
             builder.UseSetting("RateLimits:PayPerMinute", "100000");
+            // As on Azure. Requests without X-Forwarded-For are unaffected.
+            builder.UseSetting("ForwardedHeaders:Enabled", "true");
             builder.UseSetting("Webhooks:Url", WebhookUrl);
             builder.UseSetting("Webhooks:SigningSecret", WebhookSecret);
             builder.UseSetting("Webhooks:PollSeconds", "0");            // tests run the dispatcher themselves

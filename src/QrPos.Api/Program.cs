@@ -1,13 +1,16 @@
 using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Npgsql;
 using QrPos.Api;
 
-var builder = WebApplication.CreateBuilder(args);
+// One image, three entry points. Without a command it is the web API. On Azure two jobs run the
+// same image with a command: "migrate" before each deployment, "background-pass" on a schedule.
+var command = args is [var first, ..] && !first.StartsWith('-') ? first : null;
+var builder = WebApplication.CreateBuilder(command is null ? args : args[1..]);
 
-var connectionString = builder.Configuration.GetConnectionString("Postgres")
-    ?? throw new InvalidOperationException("ConnectionStrings:Postgres is not configured.");
+var postgres = new PostgresAccess(builder.Configuration);
 
 // Fail at startup, not at the first request, when a secret is missing or too short to be one.
 builder.Services.AddOptions<PaymentOptions>()
@@ -24,7 +27,8 @@ builder.Services.AddOptions<CashierOptions>()
 
 builder.Services.AddSingleton(TerminalRegistry.FromConfiguration(builder.Configuration));
 builder.Services.AddSingleton(TimeProvider.System);
-builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(connectionString));
+builder.Services.AddSingleton(postgres);
+builder.Services.AddSingleton(_ => postgres.CreateDataSource());
 builder.Services.AddSingleton<PaymentRepository>();
 builder.Services.AddSingleton<PaymentService>();
 builder.Services.AddHostedService<ExpirySweeper>();
@@ -57,11 +61,42 @@ builder.Services.AddRateLimiter(limiter =>
     limiter.AddPolicy(Endpoints.PayRateLimit, http => PerClient(http, limits.PayPerMinute));
 });
 
-var app = builder.Build();
+await using var app = builder.Build();
+
+switch (command)
+{
+    case null:
+        break;
+    case "migrate":
+        await DatabaseMigrator.RunCommandAsync(postgres, app.Configuration, app.Logger);
+        return;
+    case "background-pass":
+        await BackgroundPass.RunAsync(app.Services, CancellationToken.None);
+        return;
+    default:
+        throw new InvalidOperationException($"Unknown command '{command}'. Use migrate, background-pass or none.");
+}
 
 if (app.Configuration.GetValue("Database:MigrateOnStartup", true))
 {
-    DatabaseMigrator.Migrate(connectionString, app.Logger);
+    DatabaseMigrator.Migrate(await postgres.ConnectionStringWithPasswordAsync(), app.Logger);
+}
+
+// On Azure every request arrives through the Container Apps ingress, so the connection's address
+// is the proxy's. The ingress appends the caller's real address to X-Forwarded-For, and with the
+// default ForwardLimit of 1 only that last entry is used: a client that sends the header itself
+// cannot pick its own rate-limit bucket. Off locally, where there is no proxy and the header
+// would come straight from the client.
+if (app.Configuration.GetValue<bool>("ForwardedHeaders:Enabled"))
+{
+    var forwarded = new ForwardedHeadersOptions
+    {
+        ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto,
+    };
+    // The proxy's address is not fixed, and nothing reaches the container except through it.
+    forwarded.KnownIPNetworks.Clear();
+    forwarded.KnownProxies.Clear();
+    app.UseForwardedHeaders(forwarded);
 }
 
 app.UseCors();
@@ -77,7 +112,7 @@ app.MapCashierEndpoints();
 app.MapTerminalEndpoints();
 app.MapPayEndpoints();
 
-app.Run();
+await app.RunAsync();
 
 static RateLimitPartition<string> PerClient(HttpContext http, int permitsPerMinute) =>
     RateLimitPartition.GetFixedWindowLimiter(
